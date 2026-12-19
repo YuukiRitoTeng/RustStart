@@ -16,6 +16,8 @@ mod lifecycle;
 mod modern_port;
 #[cfg(windows)]
 mod catalog_watch;
+#[cfg(windows)]
+mod skin_port;
 
 #[cfg(windows)]
 fn main() {
@@ -31,12 +33,22 @@ fn main() {
             // Match Open-Shell's autorun setting and retain the native menu
             // if a configuration file cannot be read.
             match ruststart::openshell::runtime_settings::load(){
-                Ok(settings) if settings.boolean("AutoStart",true)=>ui::run(true),
+                Ok(settings) if settings.boolean("AutoStart",true)&&!hooks::instance_running()=>ui::run(true,None),
                 Ok(_)=>{},Err(e)=>lifecycle::report(&e.to_string()),
             }
             Ok(())
         }
-        None|Some("--preview")|Some("--replace-start")=>{ui::run(command==Some("--replace-start"));Ok(())}
+        Some("--toggle")|Some("--open")|Some("--settings")|Some("--reloadsettings")|Some("--exit")=>{
+            use hooks::InstanceAction::*;
+            let action=match command{Some("--toggle")=>Toggle,Some("--open")=>Open,Some("--settings")=>Settings,Some("--reloadsettings")=>Reload,_=>Exit};
+            if !hooks::signal_instance(action)&&!matches!(action,Reload|Exit){ui::run(true,Some(action));}
+            Ok(())
+        }
+        Some("--replace-start")=>{
+            if !hooks::instance_running(){ui::run(true,None);}
+            Ok(())
+        }
+        None|Some("--preview")=>{ui::run(false,None);Ok(())}
         _=>Err("无法识别的启动参数".into()),
     };
     if let Err(error)=result{lifecycle::report(&error);std::process::exit(1);}

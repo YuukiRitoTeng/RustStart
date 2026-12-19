@@ -11,7 +11,41 @@ const INJECTED_MARK: usize = 0x5253_5452;
 const HIT_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Dismiss }
+pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Dismiss, Instance(InstanceAction) }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum InstanceAction { Toggle=1, Open=2, Settings=3, Reload=4, Exit=5 }
+const INSTANCE_MSG:u32=WM_APP+0x521;
+fn instance_class()->windows::core::PCWSTR{w!("RustStart.Instance.Commands.v1")}
+pub fn instance_running()->bool{
+    unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())}.is_ok()
+}
+pub fn signal_instance(action:InstanceAction)->bool{
+    let Ok(hwnd)=unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())}else{return false;};
+    unsafe{PostMessageW(Some(hwnd),INSTANCE_MSG,WPARAM(action as usize),LPARAM(0))}.is_ok()
+}
+unsafe extern "system" fn instance_proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{
+    if message==INSTANCE_MSG&&lp.0==0{
+        let action=match wp.0{1=>InstanceAction::Toggle,2=>InstanceAction::Open,3=>InstanceAction::Settings,4=>InstanceAction::Reload,5=>InstanceAction::Exit,_=>return LRESULT(0)};
+        STATE.with(|slot|{if let Ok(state)=slot.try_borrow(){if let Some(state)=state.as_ref().filter(|s|live(s)){let _=state.events.try_send(HookEvent::Instance(action));}}});
+        return LRESULT(0);
+    }
+    unsafe{DefWindowProcW(hwnd,message,wp,lp)}
+}
+struct InstanceEndpoint{hwnd:HWND,instance:HINSTANCE}
+impl InstanceEndpoint{
+    fn start()->Result<Self,String>{
+        let instance:HINSTANCE=unsafe{GetModuleHandleW(None)}.map_err(|e|e.to_string())?.into();
+        let class=WNDCLASSW{lpfnWndProc:Some(instance_proc),hInstance:instance,lpszClassName:instance_class(),..Default::default()};
+        if unsafe{RegisterClassW(&class)}==0{return Err("无法注册单实例命令入口".into());}
+        match unsafe{CreateWindowExW(WINDOW_EX_STYLE(0),instance_class(),windows::core::PCWSTR::null(),WINDOW_STYLE(0),0,0,0,0,Some(HWND_MESSAGE),None,Some(instance),None)}{
+            Ok(hwnd)=>Ok(Self{hwnd,instance}),
+            Err(e)=>{unsafe{let _=UnregisterClassW(instance_class(),Some(instance));}Err(e.to_string())}
+        }
+    }
+}
+impl Drop for InstanceEndpoint{
+    fn drop(&mut self){unsafe{let _=DestroyWindow(self.hwnd);let _=UnregisterClassW(instance_class(),Some(self.instance));}}
+}
 #[derive(Clone, Copy)]
 struct StartHit { taskbar: usize, taskbar_bounds: RECT, start_bounds: RECT, sampled: POINT, observed: Instant }
 struct Shared { active: AtomicBool, stopping: AtomicBool, replace_win:AtomicBool, replace_click:AtomicBool, thread_id: AtomicU32, menu: usize, hit: Mutex<Option<StartHit>> }
@@ -79,6 +113,7 @@ fn hook_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
         Err(error) => { let _ = tx.try_send(HookEvent::Failed(error)); return; }
     };
     STATE.with(|slot| *slot.borrow_mut() = Some(State { shared: shared.clone(), events: tx.clone(), key: WinTap::default(), captured: None }));
+    let _endpoint=match InstanceEndpoint::start(){Ok(endpoint)=>Some(endpoint),Err(e)=>{let _=tx.try_send(HookEvent::Warning(e));None}};
     if !shared.stopping.load(Ordering::Acquire) {
         shared.active.store(true, Ordering::Release);
         let _ = tx.try_send(HookEvent::Ready);
@@ -272,4 +307,20 @@ pub fn native_start()->bool{
     let sent=unsafe{SendInput(&events,size)};
     if sent==1{let _=unsafe{SendInput(&[input(LWIN as u16,true,true)],size)};}
     sent==2
+}
+
+#[cfg(test)]
+mod instance_tests{
+    use super::*;
+    #[test]
+    fn message_only_endpoint_reuses_current_instance(){
+        let endpoint=InstanceEndpoint::start().unwrap();
+        assert!(instance_running());
+        assert!(signal_instance(InstanceAction::Settings));
+        let mut msg=MSG::default();
+        assert!(unsafe{PeekMessageW(&mut msg,Some(endpoint.hwnd),INSTANCE_MSG,INSTANCE_MSG,PM_REMOVE)}.as_bool());
+        assert_eq!(msg.wParam.0,InstanceAction::Settings as usize);
+        drop(endpoint);
+        assert!(!instance_running());
+    }
 }

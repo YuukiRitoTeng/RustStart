@@ -27,21 +27,21 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
 | StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；原始弹出子菜单和完整控制标志待完成；已有原始菜单文本编辑器 |
 | StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；兼容源项目 StartMenu XML 单选值、多行数据和导入/导出（隔离任务栏），原项目 SHRestricted 系统限制已接入；源项目 HKLM/HKCU 只读组策略（锁定值/默认/改变默认）及依赖表达式已接入；其余选项行为、旧版本迁移待完成；新增经典菜单显示/展开配置 |
-| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新增数字排序、主菜单倒序选项及新应用识别；完整树交互与其余排序选项待完成 |
+| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新增数字排序、主菜单倒序/初次排序保留顺序、文件夹快捷方式展开及新应用识别；完整树交互与其余排序选项待完成 |
 | StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；MFU 完整过滤、全部生命周期、策略及原行为待补齐；方向、首尾、右键入口、Escape 分级及 GPUI 焦点已接入，仍需桌面验证 |
 | StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；原生目录变更通知与去抖、快捷方式与目标时间/安装时间/UserAssist 新安装识别；打包应用日期受 Shell 属性可用性限制，新应用气泡和完整身份匹配待完成 |
-| StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、控制面板枚举、现代设置 XML 清单和本地化、Windows Search 结构化条件/搜索文件夹和取消机制已接入（当前用户范围）；内联结果需实测，原始全索引 SQL、真实现代设置页面激活及名称/关键词准确性需验收 |
+| StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、PATH 中的程序、控制面板枚举、现代设置 XML 清单和本地化、Windows Search 结构化条件/搜索文件夹和取消机制已接入（当前用户范围）；内联结果需实测，原始全索引 SQL、真实现代设置页面激活及名称/关键词准确性需验收 |
 | StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 移植原项目 Automatic/DestinationList 私有 IID/ABI、固定/最近/常用、自定义、任务、去重、移除、固定及 Shell 原始执行；不支持私有接口时回退公共接口。必须在 Windows 11 逐项实测，不宣称已兼容 |
 | StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序、接收资源管理器文件/文件夹路径并创建 Shell Link；文件夹内明确选中的复制/移动通过 IFileOperation，创建快捷方式通过 Shell Link；完整 OLE PIDL、向外拖放及展开待移植 |
-| StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、常见电源命令；原生 IContextMenu/2/3 系统扩展菜单从 GPUI 右键入口委托给 Shell（独立 STA、只使用自己的窗口）；新增显示器关闭、会话切换、无更新关机标志及权限恢复；仍需真实菜单操作与特殊命令验证。会话切换不写 HKLM UserSwitch，保留系统策略 |
-| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口，初步菜单布局、透明度、真实工作区多屏定位；完整皮肤、DPI、动画、声音及尺寸适配待移植 |
+| StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、F2 重命名、Delete/回收站确认、常见电源命令；原生 IContextMenu/2/3 系统扩展菜单从 GPUI 右键入口委托给 Shell（独立 STA、只使用自己的窗口）；新增显示器关闭、会话切换、无更新关机标志及权限恢复；仍需真实菜单操作与特殊命令验证。会话切换不写 HKLM UserSwitch，保留系统策略 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体、布尔选项、颜色、字体和边距；位图切片、所有皮肤选项/DPI、动画、声音及尺寸适配待移植 |
 | StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc、菜单方向/Home/End、Shift+F10，GPUI 焦点、Button 无障碍角色及名称；屏幕阅读器真实交互、触摸待验证/移植 |
 | StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 继承可回退的独立钩子，增加各入口原生/替代配置、显式原生菜单回退和工作区几何；仍须完整桌面验证，热键策略、生命周期等未齐 |
 | StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮左键通过低级鼠标钩子和只读 UI Automation 识别，存在不确定时保留系统原生行为；真实多屏、触控和其他快捷键回归待完成；外观替换、任务栏更改不做 |
 | StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 当前用户独立 Shell verb、CLI 路径固定；不改 Explorer 进程或 Arke 默认行为，视图中根据位置切换取消固定、完整 Shell PIDL 扩展仍待实现 |
 | StartMenuHelper/ModernSettings*.cpp | 现代设置枚举、命令及 Shell 集成 | 读取 Windows 实际 XML、新旧 SettingIdentity 结构、MUI 资源、名称/关键词去重、按 host 选择系统激活途径；旧版系统程序路径限制，真实系统页面交互待验收 |
 | StartMenuDLL/LogManager.cpp, Lib/Translations.cpp, ResourceHelper.cpp, LanguageSettingsHelper.cpp | 诊断、资源、翻译、多语言、帮助 | 待移植 |
-| StartMenu/Legacy.cpp、安装/更新、兼容数据与策略 | 生命周期、兼容迁移、自启、卸载清理、升级及版本校验 | 当前用户自启注册/注销及 CLI 启动配置；安装、自动更新、单实例命令调度、卸载清理和其余兼容迁移待完成；老 OS 专属行为按 Windows 11 能力审核 |
+| StartMenu/Legacy.cpp、安装/更新、兼容数据与策略 | 生命周期、兼容迁移、自启、卸载清理、升级及版本校验 | 当前用户自启注册/注销、CLI 启动配置、单实例消息窗口打开/切换/设置/重载/退出；安装、自动更新、卸载清理和其余兼容迁移待完成；老 OS 专属行为按 Windows 11 能力审核 |
 
 完整源文件路径及 blob hash 保存在 reference/open-shell/source-files.tsv。
 原始的 settings.json 保留其类型、组、默认值表达式和条件表达式；
@@ -66,7 +66,8 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 - new_programs.rs：源项目新安装时间窗口、系统安装宽限期、UserAssist 判断。
 - modern_settings.rs / modern_port.rs：系统设置 XML、资源解析和实际系统页面激活。
 - registry_policy.rs：只读组策略及默认值规则。
-- catalog_watch.rs / lifecycle.rs：文件夹变化通知、登录自启和资源管理器固定集成。
+- catalog_watch.rs / lifecycle.rs：文件夹变化通知、登录自启、单实例命令和资源管理器固定集成。
+- skin.rs / skin_port.rs：用户皮肤数据文件、颜色、字体、边距、变体和部分布尔选项；仅通过 GPUI 绘制。
 - user_assist.rs：原始 UserAssist 记录解码、排序权重、异常记录测试；通过只读 Shell 适配读取。
 - shell_port.rs：Shell 已知文件夹、应用目录、Shell Link、控制面板及公共跳转列表接口。
 - ui.rs：独立 GPUI 开始菜单、实际菜单项、多栏/分层导航、右键及拖放、异步加载和查询取消。

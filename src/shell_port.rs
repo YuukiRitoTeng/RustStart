@@ -104,6 +104,7 @@ pub struct Node {
     pub item:ProgramItem,
     pub icon:Option<PathBuf>,
     pub appid:Option<String>,
+    pub folder_target:Option<String>,
 }
 impl Node{
     pub fn target(&self)->&str{&self.item.primary.target}
@@ -111,6 +112,7 @@ impl Node{
     pub fn folder(&self)->bool{self.item.primary.is_folder}
     pub fn roots(&self)->Vec<String>{
         if self.item.is_apps_folder{return vec!["shell:AppsFolder".into()];}
+        if let Some(target)=&self.folder_target{return vec![target.clone()];}
         std::iter::once(self.target().to_owned()).chain(self.item.secondary.iter().map(|s|s.target.clone())).collect()
     }
 }
@@ -178,7 +180,14 @@ fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,o
     for target in roots {
         let mut source=Vec::new();
         match parse(target).and_then(|f|enumerate(&f,in_programs,modern)){
-            Ok(rows)=>for (p,icon,appid) in rows{data.insert(p.target.clone(),(icon,appid));source.push(p);},
+            Ok(rows)=>for (mut p,icon,appid) in rows{
+                let path=Path::new(&p.target);
+                let linked=if !modern&&settings.boolean("ExpandFolderLinks",true)&&path.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){
+                    shortcut_target(path).filter(|p|p.is_dir()).map(|p|p.to_string_lossy().into_owned())
+                }else{None};
+                if linked.is_some(){p.is_folder=true;}
+                data.insert(p.target.clone(),(icon,appid,linked));source.push(p);
+            },
             Err(e) if roots.len()==1=>return Err(e),
             Err(_)=>{},
         }
@@ -193,13 +202,59 @@ fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,o
         let cmp=compare_names(a,b,settings.boolean("NumericSort",true));
         if order_key=="pinned"&&settings.boolean("MainSortZA",false){cmp.reverse()}else{cmp}
     });
-    Ok(merged.into_iter().map(|item|{let(icon,appid)=data.remove(&item.primary.target).unwrap_or_default();Node{item,icon,appid}}).collect())
+    Ok(merged.into_iter().map(|item|{let(icon,appid,folder_target)=data.remove(&item.primary.target).unwrap_or_default();Node{item,icon,appid,folder_target}}).collect())
 }
 pub fn children(roots:Vec<String>,settings:RuntimeSettings)->Result<Vec<Node>,String>{
     let _apartment=Apartment::new()?;
     let modern=roots.first().is_some_and(|s|s.eq_ignore_ascii_case("shell:AppsFolder"));
     let key=roots.first().cloned().unwrap_or_default();
+    if roots.len()==1&&folder_path(&FOLDERID_Recent).ok().is_some_and(|p|p==Path::new(&key)){
+        return recent_documents(Path::new(&key),settings.integer("MaxRecentDocuments",15));
+    }
     list(&roots,false,modern,&settings,&key)
+}
+fn recent_documents(directory:&Path,maximum:i64)->Result<Vec<Node>,String>{
+    // MenuContainer.cpp: recent links sorted by link write time; only files.
+    if maximum<=0{return Ok(Vec::new());}
+    let mut links=fs::read_dir(directory).map_err(|e|e.to_string())?.flatten()
+        .filter_map(|entry|{let path=entry.path();if !path.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){return None;}
+            Some((entry.metadata().ok()?.modified().ok()?,path))}).collect::<Vec<_>>();
+    links.sort_by(|a,b|b.0.cmp(&a.0));
+    let mut rows=Vec::new();
+    for (_,path) in links{
+        if !shortcut_target(&path).is_some_and(|target|target.is_file()){continue;}
+        let Ok(item)=parse(&path.to_string_lossy())else{continue;};
+        let Some((program,icon,appid))=node(&item,false,false)else{continue;};
+        if program.display_name.to_lowercase().ends_with(".lnk"){continue;}
+        if let Some(item)=programs_tree::merge_programs([program],[],false,false).pop(){
+            rows.push(Node{item,icon,appid,folder_target:None});
+            if rows.len()>=maximum.min(1000)as usize{break;}
+        }
+    }
+    Ok(rows)
+}
+pub fn path_search(query:&str,subword:bool,cancel:&std::sync::atomic::AtomicU64,request:u64)->Vec<Entry>{
+    use std::sync::atomic::Ordering;
+    let Some(path)=std::env::var_os("PATH")else{return Vec::new();};
+    let mut seen=HashSet::new();let mut seen_dirs=HashSet::new();let mut out=Vec::new();
+    let apartment=Apartment::new();if apartment.is_err(){return out;}
+    for directory in std::env::split_paths(&path){
+        if !directory.is_absolute()||!seen_dirs.insert(directory.to_string_lossy().to_lowercase()){continue;}
+        let Ok(files)=fs::read_dir(directory)else{continue;};
+        for entry in files.flatten(){
+            if cancel.load(Ordering::Acquire)!=request||out.len()>=50{return out;}
+            let path=entry.path();
+            if !path.extension().is_some_and(|e|["exe","com","bat","cmd","msc","lnk","url"].iter().any(|x|e.eq_ignore_ascii_case(x))){continue;}
+            let Some(stem)=path.file_stem().and_then(|s|s.to_str())else{continue;};
+            let name=path.file_name().and_then(|s|s.to_str()).unwrap_or(stem);
+            if !ruststart::openshell::search_match::matches(query,stem,subword)&&!ruststart::openshell::search_match::matches(query,name,subword){continue;}
+            let target=path.to_string_lossy().into_owned();
+            if !seen.insert(target.to_lowercase()){continue;}
+            let name=parse(&target).ok().and_then(|i|display(&i,SIGDN_NORMALDISPLAY)).unwrap_or_else(||stem.to_owned());
+            out.push(Entry{name,target:target.clone(),kind:Kind::App,icon:platform::icon_for_target(&target)});
+        }
+    }
+    out
 }
 fn pin_folders()->Result<PinFolders,String>{
     Ok(PinFolders{user_start_menu:folder_path(&FOLDERID_StartMenu)?,common_start_menu:folder_path(&FOLDERID_CommonStartMenu).ok(),
@@ -241,7 +296,7 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     let mut todo:Vec<(Node,usize)>=catalog.programs.iter().cloned().map(|n|(n,0)).collect();
     let mut folders=HashSet::new();
     while let Some((n,depth))=todo.pop(){
-        if n.folder(){
+        if n.folder()&&n.folder_target.is_none(){
             if depth<10&&folders.insert(n.target().to_lowercase()){
                 if let Ok(items)=list(&n.roots(),false,false,&settings,n.target()){todo.extend(items.into_iter().map(|n|(n,depth+1)));}
             }
@@ -267,7 +322,7 @@ pub fn pin_path(path:&Path,settings:&RuntimeSettings)->Result<(),String>{
     let item=parse(&path.to_string_lossy())?;
     let (program,icon,appid)=node(&item,false,false).ok_or("无法解析 Shell 项目")?;
     let item=programs_tree::merge_programs([program],[],false,false).pop().ok_or("项目不能固定")?;
-    pin(&Node{item,icon,appid},settings)
+    pin(&Node{item,icon,appid,folder_target:None},settings)
 }
 pub fn pin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
     let _apartment=Apartment::new()?;
@@ -355,6 +410,38 @@ pub fn drop_files(paths:&[PathBuf],destination:&Path,effect:DropEffect)->Result<
     }
     result(unsafe{operation.PerformOperations()})?;
     if result(unsafe{operation.GetAnyOperationsAborted()})?.as_bool(){Err("文件操作已取消或未全部完成".into())}else{Ok(())}
+}
+#[derive(Clone,Debug)]
+pub enum FileEdit{Rename(String),Recycle}
+pub fn editable(target:&str)->bool{
+    let path=Path::new(target);
+    path.is_absolute()&&path.parent().is_some()&&path.exists()
+}
+pub fn edit_file(target:&str,edit:FileEdit)->Result<(),String>{
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    if !editable(target){return Err("该 Shell 项目不支持文件重命名或删除".into());}
+    let hr=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
+    result(hr.ok())?;let _apartment=Apartment(true);
+    let item=parse(target)?;
+    let op:IFileOperation=result(unsafe{CoCreateInstance(&FileOperation,None,CLSCTX_INPROC_SERVER)})?;
+    match edit{
+        FileEdit::Rename(name)=>{
+            if name.is_empty()||name.len()>255||name.ends_with([' ','.'])||name.chars().any(|c|c.is_control()||"<>:\"/\\|?*".contains(c))||matches!(name.as_str(),"."|".."){
+                return Err("文件名无效".into());
+            }
+            if Path::new(target).with_file_name(&name).exists()&&!Path::new(target).file_name().is_some_and(|v|v.eq_ignore_ascii_case(&name)){
+                return Err("目标名称已存在，未覆盖".into());
+            }
+            result(unsafe{op.SetOperationFlags(FOF_ALLOWUNDO)})?;
+            result(unsafe{op.RenameItem(&item,PCWSTR(wide(&name).as_ptr()),None)})?;
+        }
+        FileEdit::Recycle=>{
+            result(unsafe{op.SetOperationFlags(FOF_ALLOWUNDO|FOFX_RECYCLEONDELETE)})?;
+            result(unsafe{op.DeleteItem(&item,None)})?;
+        }
+    }
+    result(unsafe{op.PerformOperations()})?;
+    if result(unsafe{op.GetAnyOperationsAborted()})?.as_bool(){Err("文件操作已取消或未完成".into())}else{Ok(())}
 }
 pub fn open_location(target:&str)->Result<(),String>{
     let path=Path::new(target);
@@ -718,6 +805,9 @@ mod tests {
         assert_eq!(fs::read(dest.join("示例.txt")).unwrap(),b"copy test");
         drop_files(&[source.clone()],&dest,DropEffect::Link).unwrap();
         assert!(source.is_file()&&dest.join("示例.lnk").is_file());
+        edit_file(&dest.join("示例.txt").to_string_lossy(),FileEdit::Rename("重命名.txt".into())).unwrap();
+        assert!(dest.join("重命名.txt").is_file());
+        assert!(!dest.join("示例.txt").exists());
     }
     #[test]
     fn real_shell_shortcut_round_trip_in_isolated_temporary_directory(){

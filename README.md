@@ -56,3 +56,14 @@ cargo run
 - [GPUI Kit](https://github.com/longbridge/gpui-kit)：实际使用的原生 UI 依赖。
 
 当前适配代码依据 Windows 公共 API 自行编写。直接引入第三方代码前须检查许可证、来源和归属声明；不将参考项目的 Star 数当成本项目成熟度。
+
+### 开发分支命令（尚未通过完整桌面验收）
+
+- `ruststart.exe --preview`：独立预览，不安装开始键或开始按钮钩子。
+- `ruststart.exe --replace-start`：开发测试接管模式，由单实例互斥保护。
+- `--open`、`--toggle`、`--settings`、`--reloadsettings`、`--exit`：向已运行实例发送固定命令。
+- `--pin-file <文件路径>`：在独立固定目录或用户指定的开始菜单目录创建 Shell Link。
+- `--register-pin-menu` / `--unregister-pin-menu`：当前用户资源管理器固定入口。
+- `--enable-autostart` / `--disable-autostart`：当前用户登录自启。
+
+这些入口不修改原生任务栏外观或 Explorer 进程。不要把开发分支或编译产物视为正式替代版。

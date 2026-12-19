@@ -250,7 +250,10 @@ pub fn pin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
     if source.is_file()&&source.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){
         fs::copy(source,&path).map_err(|e|e.to_string())?;return Ok(());
     }
-    let item=parse(n.target())?;
+    create_shortcut(n.target(),&path)
+}
+fn create_shortcut(target:&str,path:&Path)->Result<(),String>{
+    let item=parse(target)?;
     let pidl=result(unsafe{SHGetIDListFromObject(&item)})?;
     let result=(||{
         let link:IShellLinkW=result(unsafe{CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER)})?;
@@ -528,4 +531,40 @@ fn shutdown_without_updates(restart:bool)->Result<(),String>{
     let code=unsafe{InitiateShutdownW(None,None,0,flags,SHTDN_REASON_MAJOR_APPLICATION|SHTDN_REASON_FLAG_PLANNED)};
     let _=unsafe{AdjustTokenPrivileges(token.0,false,Some(&previous),0,None,None)};
     if code==0{Ok(())}else{Err(format!("Windows 拒绝关机操作（{code}）"))}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn windows_known_folder_resolves_without_system_modification(){
+        let _apartment=Apartment::new().unwrap();
+        let folder=folder(&FOLDERID_Programs).unwrap();
+        let target=display(&folder,SIGDN_DESKTOPABSOLUTEPARSING).unwrap();
+        assert!(!target.trim().is_empty());
+        assert!(parse(&target).is_ok());
+    }
+    #[test]
+    fn real_shell_shortcut_round_trip_in_isolated_temporary_directory(){
+        let _apartment=Apartment::new().unwrap();
+        let directory=std::env::temp_dir().join(format!("RustStart-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&directory).unwrap();
+        struct Temp(PathBuf);
+        impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _temp=Temp(directory.clone());
+        let target=directory.join("Launcher target 中文.txt");
+        fs::write(&target,b"RustStart Windows Shell test").unwrap();
+        let shortcut=directory.join("快捷方式.lnk");
+        create_shortcut(&target.to_string_lossy(),&shortcut).unwrap();
+        assert!(shortcut.is_file());
+        let link:IShellLinkW=unsafe{CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER)}.unwrap();
+        let persist:IPersistFile=link.cast().unwrap();
+        let name=wide(&shortcut.to_string_lossy());
+        unsafe{persist.Load(PCWSTR(name.as_ptr()),windows::Win32::System::Com::STGM_READ)}.unwrap();
+        let pidl=unsafe{link.GetIDList()}.unwrap();
+        let item:IShellItem=unsafe{SHCreateItemFromIDList(pidl)}.unwrap();
+        unsafe{CoTaskMemFree(Some(pidl.cast()))};
+        let actual=PathBuf::from(display(&item,SIGDN_FILESYSPATH).unwrap());
+        assert_eq!(actual.canonicalize().unwrap(),target.canonicalize().unwrap());
+    }
 }

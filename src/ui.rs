@@ -184,12 +184,12 @@ impl Menu{
         }
         // Control Panel search uses the actual Shell catalog. The separately
         // configurable modern Settings subset is not a substitute for it.
-        for node in &self.catalog.settings {
+        for node in self.catalog.settings.iter().filter(|_|shell_port::control_panel_allowed()) {
             if search_match::matches(query.trim(),node.name(),true) {
                 output.push(Entry{name:node.name().into(),target:node.target().into(),kind:Kind::Setting,icon:node.icon.clone()});
             }
         }
-        if self.settings.boolean("SearchMetroSettings",true) {
+        if self.settings.boolean("SearchMetroSettings",true)&&shell_port::control_panel_allowed() {
             for row in ruststart::openshell::catalog::standard_commands() {
                 let label=commands::command_label(&row.command);
                 if search_match::matches(query.trim(),label,true) {
@@ -242,6 +242,9 @@ impl Menu{
         if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
     }
     fn command(&mut self,item:MenuItem,window:&mut Window,cx:&mut Context<Self>){
+        if item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){
+            self.error=Some("当前 Windows 策略或会话不允许此操作".into());cx.notify();return;
+        }
         let action=commands::resolve(&item);let label=commands::item_label(&item);
         match action{
             MenuAction::Programs=>self.navigate(Page::Programs,cx),
@@ -373,7 +376,7 @@ impl Menu{
             ItemKind::ColumnBreak|ItemKind::Ignore=>return div().into_any_element(),
             ItemKind::Command=>{}
         }
-        if item.is_command("search_box"){return div().into_any_element();}
+        if item.is_command("search_box")||item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){return div().into_any_element();}
         let label=commands::item_label(item);let item=item.clone();let submenu=!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_))&&!item.has_flag("NOEXPAND");
         div().id(SharedString::from(id)).w_full().rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
             .hover(|s|s.bg(rgba(0x47636a8c))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
@@ -641,6 +644,7 @@ impl Render for Menu {
                     .child(control("cancel-power","取消",false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
                     .child(control("confirm-power","确认",true,cx.listener(move|this,_,window,cx|{
                         this.confirmation=None;
+                        if !shell_port::power_available(power,&this.settings){this.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
                         let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
                         if let Err(e)=shell_port::execute_power(power,hwnd){this.error=Some(e);}else if let Some(h)=&this.hook{h.dismiss();}
                         cx.notify();
@@ -657,7 +661,7 @@ impl Render for Menu {
                     if let Some(h)=&this.hook{h.dismiss();}
                     if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
                 })))
-                .child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx))))
+                .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
                 .child(control("footer-power","电源",false,cx.listener(|this,_,_,cx|{
                     let layout=this.settings.menu();
                     let mut items=layout.items.into_iter().find(|i|i.is_command("shutdown_box")).map(|i|i.children).unwrap_or_default();

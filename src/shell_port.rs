@@ -54,10 +54,42 @@ fn known(name:&str)->Option<GUID>{
         _=>return None,
     })
 }
+/// The same read-only system restrictions used by Open-Shell's UpdateStdOptions.
+fn restricted(policy:RESTRICTIONS)->bool{(unsafe{SHRestricted(policy)})!=0}
+pub fn control_panel_allowed()->bool{!restricted(REST_NOCONTROLPANEL)&&!restricted(REST_NOSETFOLDERS)}
+fn remote_session()->bool{
+    (unsafe{windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION)})!=0
+}
+pub fn command_available(command:&str,settings:&RuntimeSettings)->bool{
+    match command{
+        "run"=>!restricted(REST_NORUN),
+        "logoff"=>!restricted(REST_STARTMENULOGOFF),
+        "disconnect"=>remote_session()&&!restricted(REST_NODISCONNECT),
+        "windows_security"=>remote_session(),
+        "shutdown"|"restart"|"shutdown_noupdate"|"restart_noupdate"|"shutdown_box"|"sleep"|"hibernate"=>
+            !restricted(REST_NOCLOSE)&&(!remote_session()||settings.boolean("RemoteShutdown",false)),
+        "undock"=>!restricted(REST_NOSMEJECTPC),
+        "search_computers"=>!restricted(REST_HASFINDCOMPUTERS),
+        "help"=>!restricted(REST_NOSMHELP),
+        "taskbar_settings"=>!restricted(REST_NOSETTASKBAR),
+        "programs_features"|"control_panel"|"pc_settings"=>control_panel_allowed(),
+        "menu_settings"=>settings.boolean("EnableSettings",true),
+        _=>true,
+    }
+}
+pub fn power_available(power:ruststart::openshell::commands::PowerCommand,settings:&RuntimeSettings)->bool{
+    use ruststart::openshell::commands::PowerCommand::*;
+    command_available(match power{
+        Lock=>"lock",Sleep=>"sleep",Hibernate=>"hibernate",LogOff=>"logoff",Restart=>"restart",
+        Shutdown=>"shutdown",RestartNoUpdate=>"restart_noupdate",ShutdownNoUpdate=>"shutdown_noupdate",
+        SwitchUser=>"switch_user",Disconnect=>"disconnect",MonitorOff=>"monitor_off",ShutdownDialog=>"shutdown_box",
+    },settings)
+}
 pub fn known_targets(names:&[String])->Result<Vec<String>,String>{
     let _apartment=Apartment::new()?;
     let mut targets=Vec::new();
     for name in names {
+        if name.starts_with("FOLDERID_Common")&&restricted(REST_NOCOMMONGROUPS){continue;}
         if let Some(id)=known(name) {
             if let Ok(item)=folder(&id) {
                 if let Some(target)=display(&item,SIGDN_DESKTOPABSOLUTEPARSING){targets.push(target);}
@@ -168,7 +200,7 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     let mut catalog=Catalog::default();
     let pins=pin_folders()?;
     if settings.pinned_mode()==PinnedMode::DedicatedFolder{fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;}
-    let roots=roots_to_strings(pins.menu_roots(settings.pinned_mode(),false,true));
+    let roots=roots_to_strings(pins.menu_roots(settings.pinned_mode(),false,!restricted(REST_NOCOMMONGROUPS)));
     let program_roots=known_targets(&["FOLDERID_Programs".into(),"FOLDERID_CommonPrograms".into()])?;
     match list(&roots,false,false,&settings,"pinned"){
         Ok(v)=>catalog.pinned=v.into_iter().filter(|n|!n.roots().iter().any(|r|program_roots.iter().any(|p|p.eq_ignore_ascii_case(r)))).collect(),
@@ -176,7 +208,7 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     }
     match list(&program_roots,true,false,&settings,"programs"){Ok(v)=>catalog.programs=v,Err(e)=>catalog.warnings.push(e)}
     match list(&["shell:AppsFolder".into()],false,true,&settings,"apps"){Ok(v)=>catalog.apps=v,Err(e)=>catalog.warnings.push(e)}
-    if let Ok(roots)=known_targets(&["FOLDERID_ControlPanelFolder".into()]){
+    if control_panel_allowed()&&let Ok(roots)=known_targets(&["FOLDERID_ControlPanelFolder".into()]){
         match list(&roots,false,false,&settings,"control-panel"){
             Ok(v)=>catalog.settings=v,Err(e)=>catalog.warnings.push(e),
         }
@@ -248,6 +280,7 @@ pub use crate::jump_port::{JumpEntry,JumpKind,JumpEdit,jumps,edit_jump,open_jump
 pub fn search_entry(n:&Node)->Entry{Entry{name:n.name().into(),target:n.target().into(),kind:Kind::App,icon:n.icon.clone()}}
 
 pub fn run_dialog()->Result<(),String>{
+    if restricted(REST_NORUN){return Err("Windows 策略禁止运行对话框".into());}
     let _apartment=Apartment::new()?;
     let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
     result(unsafe{shell.FileRun()})

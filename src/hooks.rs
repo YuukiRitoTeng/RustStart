@@ -2,7 +2,7 @@
 //! GPUI; the UIA thread only reads accessibility state. No Explorer mutation,
 //! DLL injection, registry change, taskbar region, or taskbar window styling.
 use async_channel::{Receiver, Sender};
-use ruststart::trigger::{LWIN, RWIN, WinTap};
+use ruststart::trigger::{LWIN, RWIN, WinTap, Bounds, menu_bounds};
 use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
 use windows::{core::w, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
 
@@ -14,13 +14,13 @@ const HIT_TTL: Duration = Duration::from_millis(250);
 pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Dismiss }
 #[derive(Clone, Copy)]
 struct StartHit { taskbar: usize, taskbar_bounds: RECT, start_bounds: RECT, sampled: POINT, observed: Instant }
-struct Shared { active: AtomicBool, stopping: AtomicBool, thread_id: AtomicU32, menu: usize, hit: Mutex<Option<StartHit>> }
+struct Shared { active: AtomicBool, stopping: AtomicBool, replace_win:AtomicBool, replace_click:AtomicBool, thread_id: AtomicU32, menu: usize, hit: Mutex<Option<StartHit>> }
 struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<StartHit> }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
 pub struct HookSession { shared: Arc<Shared>, mutex: HANDLE }
 impl HookSession {
-    pub fn start(menu: HWND) -> Result<(Self, Receiver<HookEvent>), String> {
+    pub fn start(menu: HWND,replace_win:bool,replace_click:bool) -> Result<(Self, Receiver<HookEvent>), String> {
         if menu.0.is_null() || !unsafe { IsWindow(Some(menu)) }.as_bool() { return Err("开始菜单窗口尚未就绪，保留原生开始菜单".into()); }
         // Session-local, and only for replacement mode. A second preview is harmless.
         let mutex = unsafe { CreateMutexW(None, false, w!("Local\\RustStart.StartIntegration.v1")) }.map_err(|e| e.to_string())?;
@@ -29,7 +29,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), thread_id: AtomicU32::new(0), menu: menu.0 as usize, hit: Mutex::new(None) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), replace_win:AtomicBool::new(replace_win), replace_click:AtomicBool::new(replace_click), thread_id: AtomicU32::new(0), menu: menu.0 as usize, hit: Mutex::new(None) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -40,6 +40,10 @@ impl HookSession {
             let _ = tx.try_send(HookEvent::Warning(format!("无法识别开始按钮，点击时使用原生菜单：{e}")));
         }
         Ok((Self { shared, mutex }, rx))
+    }
+    pub fn configure(&self,replace_win:bool,replace_click:bool) {
+        self.shared.replace_win.store(replace_win,Ordering::Release);
+        self.shared.replace_click.store(replace_click,Ordering::Release);
     }
     pub fn active(&self) -> bool { self.shared.active.load(Ordering::Acquire) }
     pub fn hwnd(&self) -> HWND { HWND(self.shared.menu as *mut _) }
@@ -140,7 +144,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
                     let vk = event.vkCode;
-                    if state.key.key_up(vk,event.time) && !modifier_down() && !extra_win_down(vk) && replace_release(vk) {
+                    if state.key.key_up(vk,event.time) && state.shared.replace_win.load(Ordering::Acquire) && !modifier_down() && !extra_win_down(vk) && replace_release(vk) {
                         let _ = state.events.try_send(HookEvent::Toggle(None)); true
                     } else { false }
                 }
@@ -192,7 +196,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             if matches!(msg, WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN|WM_MOUSEWHEEL|WM_MOUSEHWHEEL) { state.key.cancel(); }
             if msg == WM_LBUTTONDOWN {
                 state.captured = None;
-                if !modifier_down() && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } >= 0 && unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } >= 0 {
+                if state.shared.replace_click.load(Ordering::Acquire) && !modifier_down() && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } >= 0 && unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } >= 0 {
                     if let Some(hit) = recent_start(&state.shared,event.pt) { state.captured=Some(hit); return true; }
                 }
             }
@@ -252,12 +256,22 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if unsafe { GetMonitorInfoW(monitor,&mut info) }.as_bool() {
         if let Some(r) = rect(hwnd) {
-            let width = r.right-r.left; let height = r.bottom-r.top; let work = info.rcWork;
-            let x = (work.left + (work.right-work.left-width)/2).max(work.left);
-            let y = (work.bottom-height-12).max(work.top);
-            let _ = unsafe { SetWindowPos(hwnd,None,x,y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE) };
+            let as_bounds=|r:RECT|Bounds{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
+            let placement=menu_bounds(as_bounds(info.rcMonitor),as_bounds(info.rcWork),r.right-r.left,r.bottom-r.top,anchor);
+            let _ = unsafe { SetWindowPos(hwnd,None,placement.left,placement.top,placement.right-placement.left,placement.bottom-placement.top,SWP_NOZORDER|SWP_NOACTIVATE) };
         }
     }
     unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
     true
+}
+
+/// Explicit user fallback: inject only a marked left Win tap. Our own hook
+/// bypasses these events and it never changes global keyboard configuration.
+pub fn native_start()->bool{
+    if modifier_down()||(unsafe{GetAsyncKeyState(VK_LWIN.0 as i32)})<0||(unsafe{GetAsyncKeyState(VK_RWIN.0 as i32)})<0{return false;}
+    let events=[input(LWIN as u16,false,true),input(LWIN as u16,true,true)];
+    let size=std::mem::size_of::<INPUT>()as i32;
+    let sent=unsafe{SendInput(&events,size)};
+    if sent==1{let _=unsafe{SendInput(&[input(LWIN as u16,true,true)],size)};}
+    sent==2
 }

@@ -34,9 +34,9 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 公共 IApplicationDocumentLists 查询最近/常用、执行；固定、任务、自定义分组及编辑待移植 |
 | StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序；跨进程 OLE 拖放、复制/移动及展开待移植 |
 | StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、常见电源命令；Shell 完整菜单及部分特殊命令待完成 |
-| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口，初步菜单布局及透明度；完整皮肤、DPI、动画、声音及尺寸适配待移植 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口，初步菜单布局、透明度、真实工作区多屏定位；完整皮肤、DPI、动画、声音及尺寸适配待移植 |
 | StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc；完整导航、屏幕阅读器、触摸待移植 |
-| StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 旧实验钩子仅作为技术候选，不宣称等效；需逐项迁移验证 |
+| StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 继承可回退的独立钩子，增加各入口原生/替代配置、显式原生菜单回退和工作区几何；仍须完整桌面验证，热键策略、生命周期等未齐 |
 | StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮输入待实现；外观替换和任务栏更改不做 |
 | StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 待移植；不改 Explorer 进程或 Arke 的默认行为 |
 | StartMenuHelper/ModernSettings*.cpp | 现代设置枚举、命令及 Shell 集成 | 待移植 |

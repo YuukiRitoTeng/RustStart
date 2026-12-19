@@ -55,6 +55,7 @@ struct Menu {
 }
 fn control(id:impl Into<SharedString>,label:impl Into<SharedString>,active:bool,click:impl Fn(&ClickEvent,&mut Window,&mut App)+'static)->impl IntoElement{
     let label:SharedString=label.into();
+    let id:SharedString=id.into();
     div().id(id).px_3().py_2().rounded_md().cursor_pointer()
         .bg(rgba(if active{0x426d76cc}else{0x283c4966}))
         .hover(|s|s.bg(rgba(0x426d7699))).child(label).on_click(click)
@@ -90,7 +91,7 @@ impl Menu{
         };
         let (hook,hook_status)=if replace{
             let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
-            match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(HookSession::start){
+            match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(|hwnd|HookSession::start(hwnd,settings.integer("WinKey",1)==1,settings.integer("MouseClick",1)==1)){
                 Ok((session,events))=>{
                     cx.spawn_in(window,async move|this,cx|{
                         while let Ok(event)=events.recv().await{
@@ -355,7 +356,10 @@ impl Menu{
             .on_click(cx.listener(move|this,_,window,cx|this.command(item.clone(),window,cx))).into_any_element()
     }
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
-        match self.settings.set(key,value){Ok(())=>{self.persist();self.refresh(cx);},Err(e)=>self.error=Some(e)}
+        match self.settings.set(key,value){Ok(())=>{
+            if let Some(h)=&self.hook{h.configure(self.settings.integer("WinKey",1)==1,self.settings.integer("MouseClick",1)==1);}
+            self.persist();self.refresh(cx);
+        },Err(e)=>self.error=Some(e)}
         cx.notify();
     }
     fn settings_ui(&self,cx:&mut Context<Self>)->AnyElement{
@@ -364,7 +368,15 @@ impl Menu{
         for (value,name,style) in [(0,"经典单列",MenuStyle::Classic1),(1,"经典双列",MenuStyle::Classic2),(2,"Windows 7 双列",MenuStyle::Win7)]{
             styles=styles.child(control(format!("style-{value}"),name,self.settings.style()==style,cx.listener(move|this,_,_,cx|this.set("MenuStyle",SettingValue::Int(value),cx))));
         }
-        panel=panel.child(styles).child(div().text_lg().child("固定项来源"));
+        panel=panel.child(styles).child(div().text_lg().child("触发设置"));
+        for (key,label) in [("WinKey","Win 单键"),("MouseClick","开始按钮左键")] {
+            let classic=self.settings.integer(key,1)==1;
+            panel=panel.child(div().flex().items_center().justify_between().child(label)
+                .child(div().flex().gap_2()
+                    .child(control(format!("{key}-rust"),"RustStart",classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(1),cx))))
+                    .child(control(format!("{key}-native"),"Windows",!classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(2),cx))))));
+        }
+        panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
         for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
@@ -386,7 +398,9 @@ impl Menu{
         panel=panel.child(div().flex().gap_2().child(control("open-settings-file","打开配置文件",false,cx.listener(|this,_,_,cx|{
             this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
         }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
-            match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
+            match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;
+                if let Some(h)=&this.hook{h.configure(this.settings.integer("WinKey",1)==1,this.settings.integer("MouseClick",1)==1);}
+                this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
         }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
             for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
         }))));
@@ -533,6 +547,10 @@ impl Render for Menu {
         shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between()
             .child(div().flex().items_center().gap_2().child(div().size(px(32.)).rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(user.chars().next().unwrap_or('?').to_string())).child(user))
             .child(div().flex().gap_2()
+                .child(control("native-start","系统菜单",false,cx.listener(|this,_,_,cx|{
+                    if let Some(h)=&this.hook{h.dismiss();}
+                    if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
+                })))
                 .child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx))))
                 .child(control("footer-power","电源",false,cx.listener(|this,_,_,cx|{
                     let layout=this.settings.menu();
@@ -542,7 +560,7 @@ impl Render for Menu {
                     }
                     this.navigate(Page::Commands("电源".into(),items),cx);
                 })))
-                .child(control("exit","退出",false,cx.listener(|this,_,_,cx|{this.hook.take();cx.quit();})))))
+                .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit","退出",false,cx.listener(|this,_,_,cx|{this.hook.take();cx.quit();}))))))
     }
 }
 pub fn run(replace:bool){

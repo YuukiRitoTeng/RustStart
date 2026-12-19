@@ -1,2 +1,45 @@
 # RustStart
-Native Rust + GPUI Start menu replacement for Windows 11, preserving the Windows taskbar.
+
+面向 Windows 11 的原生 Rust + GPUI 开始菜单替代项目。不是任务栏替代品，也不是仅能通过输入文字操作的启动器。
+
+**开发状态：0.1.0 初始预览源码，尚未达到开始菜单接管和正式发布条件。**
+
+## 本次实现（待 Windows 编译及运行验证）
+
+- 使用 GPUI Kit 的原生界面、搜索输入框、图标卡片、固定应用、全部应用、最近启动、系统电源操作。
+- 使用 Windows Shell AppsFolder 枚举应用（包括支持的打包应用），失败时回退至用户与系统开始菜单快捷方式。
+- 通过 Shell 获取应用图标并保存到本地缓存；不在每一帧进行 Shell 查询。
+- 固定项、顺序、最近启动持久化；首次启动以目录前 12 个应用初始化固定项。
+- 文件名搜索：后台枚举用户常用的六个文件目录，最多 25,000 项、深度 10。此为预览实现，不是原生 Windows Search 的完整替代。
+- 常用设置 URI、应用运行、尝试以管理员身份启动、电源操作前确认。
+- 默认不安装、不自启动、不修改系统注册表或 Explorer，不截获 Win 键或鼠标。直接关闭程序恢复原桌面；目前仅独立窗口预览。
+
+## 构建
+
+Windows 11（x64，MSVC Rust 工具链和 Visual Studio C++ Build Tools）。
+
+```powershell
+rustup update stable
+cargo test --lib
+cargo check --all-targets
+cargo run
+```
+
+源代码当前未在真实桌面完成验收。Actions 通过仅代表自动化编译和核心逻辑测试通过，不代表已经替换原生菜单。不要将初版安装成登录自启或使用任何强制系统替换脚本。
+
+## 设计边界
+
+- 不替换 `explorer.exe`、任务栏、桌面、系统托盘；不删除或禁用原生开始菜单进程。
+- 接管只限开始菜单触发，必须保留 `Win+E`、`Win+R`、`Win+Shift+S`、`Win+Tab`、`Win+X` 等其他快捷键。
+- 用户正常打开菜单时直接看到应用，而非必须搜索。正常点击图标启动；固定、搜索、全部应用、电源都从同一菜单可达。
+- 按照 [完整功能验收表](docs/acceptance.md) 推进；完整验收前不发布正式替代版本。
+
+## 参考设计（暂未直接引入这些项目的代码）
+
+- [Open-Shell](https://github.com/Open-Shell/Open-Shell-Menu)：开始菜单行为、Shell 集成、应用管理和搜索的参考基准（MIT）。
+- [Argus](https://github.com/Ray-lea/Argus)：系统组件接管、权限、可恢复性以及 Rust GPUI 工程实践（AGPL-3.0-or-later）。
+- [Arke](https://github.com/Koimsurai/Arke)：Windows Shell、原生图标及后台任务的工程实践（AGPL-3.0-only）。
+- [OpenStart](https://github.com/Erzkanzler2k/OpenStart) / [Orbit Start](https://github.com/msh2050/orbit-start)：独立开始菜单触发与材质效果的技术参考。
+- [GPUI Kit](https://github.com/longbridge/gpui-kit)：实际使用的原生 UI 依赖。
+
+当前适配代码依据 Windows 公共 API 自行编写。直接引入第三方代码前须检查许可证、来源和归属声明；不将参考项目的 Star 数当成本项目成熟度。

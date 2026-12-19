@@ -1,0 +1,143 @@
+//! Small Windows Shell adapter. COM objects and GDI handles never leave the discovery worker.
+use ruststart::{config_dir, sort_entries, Entry, Kind};
+use std::{ffi::c_void, fs, hash::{Hash, Hasher}, path::{Path, PathBuf}, ptr, process::Command};
+
+type HResult = i32;
+type Handle = *mut c_void;
+#[repr(C)]
+struct Guid { a: u32, b: u16, c: u16, d: [u8; 8] }
+const fn guid(a: u32, b: u16, c: u16, d: [u8; 8]) -> Guid { Guid { a,b,c,d } }
+const SHELL_ITEM: Guid = guid(0x43826d1e,0xe718,0x42ee,[0xbc,0x55,0xa1,0xe2,0x61,0xc3,0x7b,0xfe]);
+const ENUM_ITEMS: Guid = guid(0x70629033,0xe363,0x4a28,[0xa5,0x67,0x0d,0xb7,0x80,0x06,0xe6,0xd7]);
+const BHID_ENUM_ITEMS: Guid = guid(0x94f60519,0x2850,0x4924,[0xaa,0x5a,0xd1,0x5e,0x84,0x86,0x80,0x39]);
+const IMAGE_FACTORY: Guid = guid(0xbcc18b79,0xba16,0x442f,[0x80,0xc4,0x8a,0x59,0xc3,0x0c,0x46,0x3b]);
+#[repr(C)]
+struct Size { cx: i32, cy: i32 }
+#[repr(C)]
+struct Bitmap { kind: i32, width: i32, height: i32, width_bytes: i32, planes: u16, bits_pixel: u16, bits: Handle }
+#[repr(C)]
+struct BitmapInfo { size: u32, width: i32, height: i32, planes: u16, bit_count: u16, compression: u32, size_image: u32, xppm: i32, yppm: i32, clr_used: u32, clr_important: u32, colors: [u32; 1] }
+
+#[link(name="ole32")]
+unsafe extern "system" { fn CoInitializeEx(reserved: Handle, mode: u32) -> HResult; fn CoUninitialize(); fn CoTaskMemFree(value: Handle); }
+#[link(name="shell32")]
+unsafe extern "system" { fn SHCreateItemFromParsingName(path: *const u16, bind: Handle, iid: *const Guid, out: *mut Handle) -> HResult; fn ShellExecuteW(hwnd: Handle, verb: *const u16, path: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize; }
+#[link(name="gdi32")]
+unsafe extern "system" { fn GetObjectW(obj: Handle, size: i32, out: Handle) -> i32; fn GetDIBits(dc: Handle, bitmap: Handle, start: u32, count: u32, bits: Handle, info: *mut BitmapInfo, usage: u32) -> i32; fn DeleteObject(obj: Handle) -> i32; }
+#[link(name="user32")]
+unsafe extern "system" { fn GetDC(hwnd: Handle) -> Handle; fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32; fn LockWorkStation() -> i32; }
+#[link(name="PowrProf")]
+unsafe extern "system" { fn SetSuspendState(hibernate: u8, force: u8, disable_wake: u8) -> u8; }
+
+fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain(Some(0)).collect() }
+fn error(hr: HResult) -> String { format!("Windows Shell HRESULT 0x{:08X}", hr as u32) }
+struct Apartment;
+impl Apartment { fn new() -> Result<Self, String> { let h = unsafe { CoInitializeEx(ptr::null_mut(), 2) }; if h < 0 { Err(error(h)) } else { Ok(Self) } } }
+impl Drop for Apartment { fn drop(&mut self) { unsafe { CoUninitialize() } } }
+struct Com(Handle);
+impl Com {
+    fn checked(hr: HResult, p: Handle) -> Result<Self, String> { if hr < 0 || p.is_null() { Err(error(hr)) } else { Ok(Self(p)) } }
+    // COM ABI: every interface begins with a pointer to its vtable. Callers supply the documented method index/signature.
+    unsafe fn method(&self, slot: usize) -> Handle { unsafe { *(*(self.0 as *const *const Handle)).add(slot) } }
+    fn parse(target: &str) -> Result<Self, String> { let mut p = ptr::null_mut(); let hr = unsafe { SHCreateItemFromParsingName(wide(target).as_ptr(), ptr::null_mut(), &SHELL_ITEM, &mut p) }; Self::checked(hr, p) }
+    fn name(&self, kind: u32) -> Option<String> {
+        let f: unsafe extern "system" fn(Handle, u32, *mut *mut u16) -> HResult = unsafe { std::mem::transmute(self.method(5)) };
+        let mut p = ptr::null_mut(); let hr = unsafe { f(self.0, kind, &mut p) }; if hr < 0 || p.is_null() { return None; }
+        let mut n = 0; unsafe { while *p.add(n) != 0 { n += 1; } }
+        let value = unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(p, n)) }; unsafe { CoTaskMemFree(p.cast()) }; Some(value)
+    }
+    fn enumerate(&self) -> Result<Self, String> {
+        let f: unsafe extern "system" fn(Handle, Handle, *const Guid, *const Guid, *mut Handle) -> HResult = unsafe { std::mem::transmute(self.method(3)) };
+        let mut p = ptr::null_mut(); let hr = unsafe { f(self.0, ptr::null_mut(), &BHID_ENUM_ITEMS, &ENUM_ITEMS, &mut p) }; Self::checked(hr,p)
+    }
+    fn next(&self) -> Result<Option<Self>, String> {
+        let f: unsafe extern "system" fn(Handle, u32, *mut Handle, *mut u32) -> HResult = unsafe { std::mem::transmute(self.method(3)) };
+        let mut p = ptr::null_mut(); let mut fetched = 0; let hr = unsafe { f(self.0, 1, &mut p, &mut fetched) };
+        if hr < 0 { return Err(error(hr)); } if fetched == 0 { return Ok(None); } Self::checked(hr,p).map(Some)
+    }
+    fn query(&self, iid: &Guid) -> Result<Self, String> {
+        let f: unsafe extern "system" fn(Handle, *const Guid, *mut Handle) -> HResult = unsafe { std::mem::transmute(self.method(0)) };
+        let mut p = ptr::null_mut(); let hr = unsafe { f(self.0, iid, &mut p) }; Self::checked(hr,p)
+    }
+}
+impl Drop for Com { fn drop(&mut self) { let release: unsafe extern "system" fn(Handle) -> u32 = unsafe { std::mem::transmute(self.method(2)) }; unsafe { release(self.0); } } }
+struct GdiBitmap(Handle);
+impl Drop for GdiBitmap { fn drop(&mut self) { unsafe { DeleteObject(self.0); } } }
+fn icon(item: &Com, target: &str) -> Option<PathBuf> {
+    let dir = config_dir().ok()?.join("icons-v1"); fs::create_dir_all(&dir).ok()?;
+    let mut hash = std::collections::hash_map::DefaultHasher::new(); target.hash(&mut hash);
+    let path = dir.join(format!("{:016x}.png", hash.finish())); if path.is_file() { return Some(path); }
+    let factory = item.query(&IMAGE_FACTORY).ok()?;
+    let get: unsafe extern "system" fn(Handle, Size, u32, *mut Handle) -> HResult = unsafe { std::mem::transmute(factory.method(3)) };
+    let mut bitmap = ptr::null_mut(); let hr = unsafe { get(factory.0, Size {cx: 48, cy: 48}, 4, &mut bitmap) }; if hr < 0 || bitmap.is_null() { return None; }
+    let bmp = GdiBitmap(bitmap);
+    let mut obj: Bitmap = unsafe { std::mem::zeroed() };
+    if unsafe { GetObjectW(bmp.0, std::mem::size_of::<Bitmap>() as i32, (&mut obj as *mut Bitmap).cast()) } == 0 { return None; }
+    let w = obj.width; let h = obj.height; if w <= 0 || h <= 0 || w > 512 || h > 512 { return None; }
+    let mut info = BitmapInfo { size: 40, width: w, height: -h, planes: 1, bit_count: 32, compression: 0, size_image: 0, xppm: 0,yppm: 0,clr_used: 0,clr_important: 0,colors: [0] };
+    let mut pixels = vec![0u8; (w * h * 4) as usize]; let dc = unsafe { GetDC(ptr::null_mut()) }; if dc.is_null() { return None; }
+    let rows = unsafe { GetDIBits(dc, bmp.0, 0, h as u32, pixels.as_mut_ptr().cast(), &mut info, 0) }; unsafe { ReleaseDC(ptr::null_mut(),dc); }
+    if rows != h { return None; }
+    let all_zero = pixels.chunks_exact(4).all(|p| p[3] == 0);
+    for p in pixels.chunks_exact_mut(4) { p.swap(0,2); if all_zero { p[3] = 255; } else if p[3] != 0 && p[3] != 255 { let a = p[3] as u32; for c in &mut p[..3] { *c = ((*c as u32 * 255 / a).min(255)) as u8; } } }
+    let tmp = path.with_extension("tmp"); image::save_buffer_with_format(&tmp, &pixels, w as u32,h as u32,image::ColorType::Rgba8,image::ImageFormat::Png).ok()?; fs::rename(tmp, &path).ok()?; Some(path)
+}
+fn shell_apps() -> Result<Vec<Entry>, String> {
+    let _apartment = Apartment::new()?;
+    let folder = Com::parse("shell:AppsFolder").or_else(|_| Com::parse("::{4234d49b-0245-4df3-b780-3893943456e1}"))?;
+    let enumerator = folder.enumerate()?; let mut result = Vec::new();
+    while let Some(item) = enumerator.next()? {
+        if let (Some(name), Some(target)) = (item.name(0), item.name(0x80028000)) {
+            if name.is_empty() || target.is_empty() { continue; }
+            let mut entry = Entry::new(name, target, Kind::App); entry.icon = icon(&item, &entry.target); result.push(entry);
+        }
+    }
+    if result.is_empty() { return Err("AppsFolder did not return applications".into()); }
+    sort_entries(&mut result); Ok(result)
+}
+fn scan(root: &Path, depth: usize, limit: usize, out: &mut Vec<Entry>, kind: Kind, only_links: bool) {
+    if depth == 0 || out.len() >= limit { return; }
+    let Ok(children) = fs::read_dir(root) else { return; };
+    for item in children.flatten() {
+        if out.len() >= limit { break; }
+        let Ok(ty) = item.file_type() else { continue; }; let path = item.path();
+        if ty.is_symlink() { continue; }
+        if ty.is_dir() { scan(&path, depth-1, limit,out,kind,only_links); continue; }
+        if !ty.is_file() { continue; }
+        if only_links && !path.extension().is_some_and(|s| s.eq_ignore_ascii_case("lnk")) { continue; }
+        let name = if only_links { path.file_stem() } else { path.file_name() };
+        if let Some(name) = name { let name = name.to_string_lossy().into_owned(); if name != "desktop.ini" { out.push(Entry::new(name, path.to_string_lossy(), kind)); } }
+    }
+}
+pub fn discover() -> (Vec<Entry>, Option<String>) {
+    let (mut result, warning) = match shell_apps() { Ok(apps) => (apps,None), Err(e) => {
+        let mut apps = Vec::new(); for var in ["APPDATA","PROGRAMDATA"] { if let Some(root) = std::env::var_os(var) { scan(&PathBuf::from(root).join("Microsoft/Windows/Start Menu/Programs"), 12, 20000, &mut apps, Kind::App, true); } }
+        (apps, Some(format!("应用目录获取失败，已回退到快捷方式：{e}")))
+    } };
+    for (name, target) in [("设置", "ms-settings:"), ("显示设置", "ms-settings:display"), ("蓝牙和设备", "ms-settings:bluetooth"), ("个性化", "ms-settings:personalization"), ("Windows 更新", "ms-settings:windowsupdate"), ("网络和 Internet", "ms-settings:network"), ("已安装应用", "ms-settings:appsfeatures"), ("系统信息", "ms-settings:about"), ("声音", "ms-settings:sound"), ("电源和电池", "ms-settings:powersleep")] { result.push(Entry::new(name,target,Kind::Setting)); }
+    sort_entries(&mut result); (result,warning)
+}
+pub fn discover_files() -> Vec<Entry> {
+    let mut result = Vec::new();
+    if let Some(home) = std::env::var_os("USERPROFILE") { let home = PathBuf::from(home); for folder in ["Desktop","Documents","Downloads","Pictures","Music","Videos"] { scan(&home.join(folder), 10, 25000, &mut result, Kind::File, false); } }
+    sort_entries(&mut result); result
+}
+
+pub fn launch(target: &str, admin: bool) -> Result<(),String> {
+    if target.contains('\0') { return Err("无效的目标路径".into()); }
+    let verb = wide(if admin { "runas" } else { "open" }); let target = wide(target);
+    let rc = unsafe { ShellExecuteW(ptr::null_mut(), verb.as_ptr(), target.as_ptr(), ptr::null(), ptr::null(), 1) };
+    if rc <= 32 { Err(format!("Windows 无法打开该项目（代码 {rc}）")) } else { Ok(()) }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Power { Lock, Sleep, SignOut, Restart, Shutdown }
+impl Power {
+    pub fn label(self) -> &'static str { match self { Self::Lock=>"锁定",Self::Sleep=>"睡眠",Self::SignOut=>"注销",Self::Restart=>"重启",Self::Shutdown=>"关机" } }
+    pub fn execute(self) -> Result<(),String> {
+        match self {
+            Self::Lock => if unsafe { LockWorkStation() } != 0 { Ok(()) } else { Err("无法锁定工作站".into()) },
+            Self::Sleep => if unsafe { SetSuspendState(0,0,0) } != 0 { Ok(()) } else { Err("当前电源策略不允许睡眠".into()) },
+            other => { let root = std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?; let app = PathBuf::from(root).join("System32/shutdown.exe"); let args: &[&str] = match other { Self::SignOut => &["/l"], Self::Restart => &["/r","/t","0"], Self::Shutdown => &["/s","/t","0"], _ => unreachable!() }; Command::new(app).args(args).spawn().map(|_|()).map_err(|e| e.to_string()) }
+        }
+    }
+}

@@ -1,0 +1,26 @@
+name: Windows build and core tests
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: Update Rust stable toolchain
+        run: rustup update stable
+      - name: Unit tests
+        run: cargo +stable test --lib
+      - name: Compile all targets
+        run: cargo +stable check --all-targets
+      - name: Build preview executable
+        run: cargo +stable build --release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ruststart-preview-windows-x64
+          path: target/release/ruststart.exe
+          if-no-files-found: error

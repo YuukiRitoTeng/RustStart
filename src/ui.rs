@@ -6,7 +6,7 @@ use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
 use ruststart::openshell::{
     commands::{self,MenuAction,PowerCommand},custom_menu::{MenuItem,ItemKind,MenuStyle},
-    runtime_settings::{self,RuntimeSettings,SettingValue},search_match,
+    runtime_settings::{self,RuntimeSettings,SettingValue},search_match,settings_backup,
 };
 use std::{sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use windows::Win32::Foundation::HWND;
@@ -14,12 +14,12 @@ use windows::Win32::Foundation::HWND;
 #[derive(Clone)]
 enum Page {
     Home, Programs, Apps, Recent, Folder(String,Vec<Node>,Vec<MenuItem>,bool), Commands(String,Vec<MenuItem>),
-    Settings, Customize(String,Entity<TextareaState>), Jumps(String,Vec<(String,Vec<JumpEntry>)>),
+    Settings, Backup(Entity<InputState>), Customize(String,Entity<TextareaState>), Jumps(String,Vec<(String,Vec<JumpEntry>)>),
 }
 impl Page {
     fn title(&self)->String{match self{
         Self::Home=>"开始".into(),Self::Programs=>"全部程序".into(),Self::Apps=>"全部应用".into(),
-        Self::Recent=>"最近使用".into(),Self::Folder(s,_,_,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),Self::Customize(_,_)=>"自定义菜单".into(),
+        Self::Recent=>"最近使用".into(),Self::Folder(s,_,_,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),Self::Backup(_)=>"设置备份与恢复".into(),Self::Customize(_,_)=>"自定义菜单".into(),
     }}
 }
 #[derive(Clone)]
@@ -50,6 +50,7 @@ struct Menu {
     searching:bool,
     selected:usize,
     error:Option<String>,
+    backup_notice:Option<String>,
     hook:Option<HookSession>,
     hook_status:Option<String>,
     subscriptions:Vec<Subscription>,
@@ -106,7 +107,7 @@ impl Menu{
         }else{(None,None)};
         let mut this=Self{search,settings,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),
             context:None,jump_context:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,hook,hook_status,subscriptions:vec![sub]};
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,backup_notice:None,hook,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);this
     }
     fn on_hook(&mut self,event:HookEvent,window:&mut Window,cx:&mut Context<Self>){
@@ -418,6 +419,12 @@ impl Menu{
             let editor=cx.new(|cx|TextareaState::new(window,cx).rows(13).default_value(text));
             this.navigate(Page::Customize(key.to_owned(),editor),cx);
         })));
+        panel=panel.child(control("backup-settings","导入 / 导出 Open-Shell XML 设置",false,cx.listener(|this,_,window,cx|{
+            let path=runtime_settings::settings_path().map(|p|p.with_file_name("start-menu-backup.xml").to_string_lossy().into_owned()).unwrap_or_default();
+            let field=cx.new(|cx|InputState::new(window,cx).placeholder("XML 文件完整路径"));
+            field.update(cx,|state,cx|state.set_value(path.as_str(),window,cx));
+            this.backup_notice=None;this.navigate(Page::Backup(field),cx);
+        })));
         panel=panel.child(div().flex().gap_2().child(control("open-settings-file","打开配置文件",false,cx.listener(|this,_,_,cx|{
             this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
         }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
@@ -432,7 +439,7 @@ impl Menu{
 }
 impl Render for Menu {
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty();
+        let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty()&&!matches!(self.page,Page::Backup(_)|Page::Customize(_, _));
         let layout=self.settings.menu();
         let mut body=div().id("menu-body").flex_1().min_h(px(0.)).overflow_y_scroll();
         if searching{
@@ -497,6 +504,41 @@ impl Render for Menu {
                 }
                 Page::Commands(_,items)=>{body=body.child(div().flex().flex_col().p_2().children(items.iter().enumerate().map(|(i,item)|self.command_row(item,format!("submenu-{i}"),cx)).collect::<Vec<_>>()));}
                 Page::Settings=>{body=body.child(self.settings_ui(cx));}
+                Page::Backup(field)=>{
+                    let import=field.clone();let export=field.clone();
+                    let mut panel=div().p_3().flex().flex_col().gap_3()
+                        .child("支持 Open-Shell StartMenu XML 设置。导入会恢复备份中的菜单设置并重置缺省项，不涉及任务栏外观、应用固定记录和最近历史。")
+                        .child(Input::new(field))
+                        .child(div().flex().gap_2()
+                            .child(control("backup-export","导出至新文件",false,cx.listener(move|this,_,_,cx|{
+                                let path=std::path::PathBuf::from(export.read(cx).value().trim());
+                                match settings_backup::save_file(&this.settings,&path){
+                                    Ok(())=>{this.error=None;this.backup_notice=Some(format!("已导出：{}",path.display()));}
+                                    Err(e)=>{this.backup_notice=None;this.error=Some(format!("导出失败（已有文件不会覆盖）：{e}"));}
+                                }
+                                cx.notify();
+                            })))
+                            .child(control("backup-import","确认导入并应用",true,cx.listener(move|this,_,_,cx|{
+                                let path=std::path::PathBuf::from(import.read(cx).value().trim());
+                                match settings_backup::restore_file(&this.settings,&path){
+                                    Ok((settings,ignored))=>{
+                                        // Persist before changing the active configuration. An invalid local
+                                        // settings file is never silently discarded by an import.
+                                        if !this.save_allowed{this.error=Some("当前配置文件无效，请先备份并修复原配置文件".into());cx.notify();return;}
+                                        match runtime_settings::save(&settings){
+                                            Ok(())=>{this.settings=settings;this.error=None;this.backup_notice=Some(format!("已导入，忽略 {ignored} 个不适用或无效设置"));
+                                                if let Some(h)=&this.hook{h.configure(this.settings.integer("WinKey",1)==1,this.settings.integer("MouseClick",1)==1);}
+                                                this.refresh(cx);}
+                                            Err(e)=>this.error=Some(format!("无法保存导入的设置：{e}")),
+                                        }
+                                    }
+                                    Err(e)=>{this.backup_notice=None;this.error=Some(e);}
+                                }
+                                cx.notify();
+                            })));
+                    if let Some(notice)=&self.backup_notice{panel=panel.child(notice.clone());}
+                    body=body.child(panel);
+                }
                 Page::Customize(key,editor)=>{
                     let key=key.clone();let editor=editor.clone();
                     body=body.child(div().p_3().flex().flex_col().gap_2()
@@ -550,7 +592,7 @@ impl Render for Menu {
         if !searching&&!matches!(self.page,Page::Home){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
-        if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Customize(_, _)){
+        if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Customize(_, _)|Page::Backup(_)){
             shell=shell.child(Input::new(&self.search));
         }
         shell=shell.child(body);

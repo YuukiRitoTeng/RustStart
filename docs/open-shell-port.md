@@ -26,7 +26,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 |---|---|---|
 | Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
 | StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；原始弹出子菜单和完整控制标志待完成；已有原始菜单文本编辑器 |
-| StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；策略锁定、依赖、备份导入导出、完整选项行为待完成；新增经典菜单显示/展开配置 |
+| StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；兼容源项目 StartMenu XML 单选值、多行数据和导入/导出（隔离任务栏），策略锁定、依赖、完整选项行为及旧版本迁移待完成；新增经典菜单显示/展开配置 |
 | StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新应用、完整树交互与排序选项待完成 |
 | StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；MFU 完整过滤、全部生命周期、键盘导航、策略及原行为待补齐 |
 | StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；实时刷新、新安装、完整打包应用及身份匹配待完成 |
@@ -60,13 +60,15 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 本轮替换旧 GPUI 实验 UI，接到上述真实菜单模型：
 - commands.rs：原始 58 条命令的分派、系统命令与不支持项。
 - runtime_settings.rs：源声明类型及默认值、配置覆盖、菜单配置和固定顺序。
-- search_match.rs：Open-Shell 单词/词内匹配和核心测试。\n- jump_port.rs：原始跳转列表分组、私有接口精确 IID 查询、公共 API 回退和实际 Shell 命令执行。\n- user_assist.rs：原始 UserAssist 记录解码、排序权重、异常记录测试；通过只读 Shell 适配读取。
+- search_match.rs：Open-Shell 单词/词内匹配和核心测试。
+- jump_port.rs：原始跳转列表分组、私有接口精确 IID 查询、公共 API 回退和实际 Shell 命令执行。
+- user_assist.rs：原始 UserAssist 记录解码、排序权重、异常记录测试；通过只读 Shell 适配读取。
 - shell_port.rs：Shell 已知文件夹、应用目录、Shell Link、控制面板及公共跳转列表接口。
 - ui.rs：独立 GPUI 开始菜单、实际菜单项、多栏/分层导航、右键及拖放、异步加载和查询取消。
 
 这些是开发代码，不是验收结论。Windows 编译和完整桌面回归必须独立确认。
 固定目录默认隔离到 RustStart 自己的配置存储，不修改已存在的 Open-Shell 目录；
-实际 Shell link 创建已接入；原生菜单导入与备份仍需实现，真实桌面未验收。原始默认固定行为并非“任选前 12 个应用”。
+实际 Shell link 创建已接入；原生固定目录导入及固定记录备份仍需实现，XML 设置导入/导出已接入，真实桌面未验收。原始默认固定行为并非“任选前 12 个应用”。
 
 ## 进入可发布状态的验收条件
 

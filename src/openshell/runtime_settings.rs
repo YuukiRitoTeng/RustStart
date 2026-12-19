@@ -1,6 +1,6 @@
 //! Typed settings/storage derived from Open-Shell's g_Settings. Unknown and
 //! unsupported values survive round-trips. No taskbar setting is applied.
-use super::{catalog::{self,SettingDeclaration},custom_menu::{self,MenuLayout,MenuOptions,MenuStyle},menu_history::{PinnedMode,RecentHistory}};
+use super::{catalog::{self,SettingDeclaration},custom_menu::{self,MenuItem,MenuLayout,MenuOptions,MenuStyle},menu_history::{PinnedMode,RecentHistory}};
 use serde::{Deserialize,Serialize};
 use std::{collections::BTreeMap,fs,io,path::PathBuf};
 
@@ -91,7 +91,42 @@ impl RuntimeSettings {
         let key=match style {MenuStyle::Classic1=>"MenuItems1",MenuStyle::Classic2=>"MenuItems2",MenuStyle::Win7=>"MenuItems7"};
         let options=MenuOptions{modern_os:true,programs_inline:self.integer("ProgramsStyle",1)==1,include_modern_apps:self.boolean("AllProgramsMetro",true),control_panel_categories:self.boolean("ControlPanelCategories",false)};
         let text=self.text(key).unwrap_or_else(||custom_menu::default_menu(style,true).into());
-        custom_menu::parse_menu(style,&text,options)
+        let mut layout=custom_menu::parse_menu(style,&text,options);
+        self.apply_menu_settings(&mut layout.items,style);
+        layout
+    }
+    fn apply_menu_settings(&self,items:&mut Vec<MenuItem>,style:MenuStyle){
+        items.retain_mut(|item|{
+            let cmd=item.command.as_deref().unwrap_or("");
+            if cmd=="programs" && style==MenuStyle::Win7 && self.integer("ProgramsStyle",1)==2 {return false;}
+            if cmd=="search_box" && self.integer("SearchBox",1)==0 {return false;}
+            if style!=MenuStyle::Win7 {
+                // MenuContainer::UpdateStdOptions: classic special item values
+                // 0 (hidden), 1 (single item) and 2 (expanded menu).
+                let mode=match cmd {
+                    "computer"=>Some("Computer"),"favorites"=>Some("Favorites"),"recent_documents"=>Some("Documents"),
+                    "user_files"=>Some("UserFiles"),"user_documents"=>Some("UserDocuments"),
+                    "user_pictures"=>Some("UserPictures"),"control_panel"=>Some("ControlPanel"),
+                    "network"=>Some("Network"),"printers"=>Some("Printers"),"shutdown_box"=>Some("Shutdown"),
+                    _=>None,
+                };
+                if let Some(key)=mode {
+                    match self.integer(key,1) {
+                        0=>return false,
+                        1=>if !item.has_flag("NOEXPAND"){item.flags.push("NOEXPAND".into());},
+                        _=>{},
+                    }
+                }
+                let visible=match cmd{
+                    "apps"=>Some("ShowAppsMenu"),"help"=>Some("Help"),"run"=>Some("Run"),
+                    "search"=>Some("Search"),"logoff"=>Some("LogOff"),"undock"=>Some("Undock"),
+                    _=>None,
+                };
+                if visible.is_some_and(|key|!self.boolean(key,true)){return false;}
+            }
+            self.apply_menu_settings(&mut item.children,style);
+            true
+        });
     }
 }
 
@@ -125,6 +160,17 @@ mod tests {
         assert_eq!(s.menu().style,MenuStyle::Classic1);
         assert!(s.set("MenuStyle",SettingValue::Text("bad".into())).is_err());
         assert!(s.set("TaskbarOpacity",SettingValue::Int(0)).is_err());
+    }
+    #[test] fn classic_visibility_and_expansion_match_source(){
+        let mut s=RuntimeSettings::default();
+        s.set("MenuStyle",SettingValue::Int(0)).unwrap();
+        s.set("Favorites",SettingValue::Int(0)).unwrap();
+        s.set("Computer",SettingValue::Int(1)).unwrap();
+        let layout=s.menu();
+        assert!(!layout.items.iter().any(|i|i.is_command("favorites")));
+        assert!(layout.items.iter().find(|i|i.is_command("computer")).unwrap().has_flag("NOEXPAND"));
+        s.set("Run",SettingValue::Bool(false)).unwrap();
+        assert!(!s.menu().items.iter().any(|i|i.is_command("run")));
     }
     #[test] fn unknown_values_round_trip() {
         let data=r#"{"overrides":{"FutureSetting":"keep","SearchFiles":false}}"#;

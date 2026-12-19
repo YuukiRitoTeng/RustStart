@@ -1,7 +1,7 @@
 //! GPUI Start menu driven by the migrated Open-Shell model. Native taskbar
 //! windows are never restyled or reparented.
 use crate::{hooks::{self,HookEvent,HookSession},platform,shell_port::{self,Catalog,Node,JumpEntry}};
-use gpui_kit::{component::input::{Input,InputEvent,InputState},prelude::*,*};
+use gpui_kit::{component::input::{Input,InputEvent,InputState},base::input::{Textarea,TextareaState},prelude::*,*};
 use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
 use ruststart::openshell::{
@@ -13,13 +13,13 @@ use windows::Win32::Foundation::HWND;
 
 #[derive(Clone)]
 enum Page {
-    Home, Programs, Apps, Recent, Folder(String,Vec<Node>), Commands(String,Vec<MenuItem>),
-    Settings, Jumps(String,Vec<(String,Vec<JumpEntry>)>),
+    Home, Programs, Apps, Recent, Folder(String,Vec<Node>,Vec<MenuItem>,bool), Commands(String,Vec<MenuItem>),
+    Settings, Customize(String,Entity<TextareaState>), Jumps(String,Vec<(String,Vec<JumpEntry>)>),
 }
 impl Page {
     fn title(&self)->String{match self{
         Self::Home=>"开始".into(),Self::Programs=>"全部程序".into(),Self::Apps=>"全部应用".into(),
-        Self::Recent=>"最近使用".into(),Self::Folder(s,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),
+        Self::Recent=>"最近使用".into(),Self::Folder(s,_,_,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),Self::Customize(_,_)=>"自定义菜单".into(),
     }}
 }
 #[derive(Clone)]
@@ -116,7 +116,7 @@ impl Menu{
             HookEvent::Toggle(anchor)=>{
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
                     if hooks::toggle_own_window(h.hwnd(),anchor){
-                        self.page=Page::Home;self.navigation.clear();self.context=None;self.confirmation=None;
+                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);state.focus(window,cx);});
                         window.activate_window();
                         if !self.loading && self.last_refresh.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){self.refresh(cx);}
@@ -151,10 +151,11 @@ impl Menu{
         if query.trim().is_empty()||!self.settings.boolean("SearchFiles",true){cx.notify();return;}
         self.searching=true;
         let cancel=self.search_ticket.clone();
+        let contents=self.settings.boolean("SearchContents",false);
         let task=cx.background_spawn(async move{
             std::thread::sleep(std::time::Duration::from_millis(180));
             if cancel.load(Ordering::Acquire)!=ticket {return Ok(Vec::new());}
-            shell_port::indexed_search(query,cancel,ticket)
+            shell_port::indexed_search(query,contents,cancel,ticket)
         });
         cx.spawn(async move|this,cx|{
             let result=task.await;
@@ -221,21 +222,21 @@ impl Menu{
         }
         cx.notify();
     }
-    fn load_folder(&mut self,title:String,roots:Vec<String>,cx:&mut Context<Self>){
-        self.navigate(Page::Folder(title.clone(),Vec::new()),cx);
+    fn load_folder(&mut self,title:String,roots:Vec<String>,items:Vec<MenuItem>,items_first:bool,cx:&mut Context<Self>){
+        self.navigate(Page::Folder(title.clone(),Vec::new(),items.clone(),items_first),cx);
         let ticket=self.folder_ticket;let settings=self.settings.clone();
         let task=cx.background_spawn(async move{shell_port::children(roots,settings)});
         cx.spawn(async move|this,cx|{
             let result=task.await;
             let _=this.update(cx,|this,cx|{
                 if this.folder_ticket!=ticket{return;}
-                match result{Ok(rows)=>this.page=Page::Folder(title,rows),Err(e)=>this.error=Some(e)}
+                match result{Ok(rows)=>this.page=Page::Folder(title,rows,items,items_first),Err(e)=>this.error=Some(e)}
                 cx.notify();
             });
         }).detach();
     }
     fn node_click(&mut self,node:&Node,cx:&mut Context<Self>){
-        if node.folder(){self.load_folder(node.name().into(),node.roots(),cx)}else{self.launch(node.target(),None,false,cx)}
+        if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
     }
     fn command(&mut self,item:MenuItem,window:&mut Window,cx:&mut Context<Self>){
         let action=commands::resolve(&item);let label=commands::item_label(&item);
@@ -250,11 +251,15 @@ impl Menu{
                 let title=label.clone();let open=item.has_flag("NOEXPAND");
                 match shell_port::known_targets(&names){
                     Ok(roots) if open=>{if let Some(target)=roots.first(){self.launch(target,None,false,cx);}},
-                    Ok(roots)=>self.load_folder(title,roots,cx),
+                    Ok(roots)=>self.load_folder(title,roots,item.children.clone(),item.has_flag("ITEMS_FIRST"),cx),
                     Err(e)=>self.error=Some(e),
                 }
             }
-            MenuAction::Shell(target)=>self.launch(&target,None,false,cx),
+            MenuAction::Shell(target)=>{
+                if item.is_command("control_panel")&&!item.has_flag("NOEXPAND")&&target.starts_with("::{"){
+                    self.load_folder(label,vec![target],item.children.clone(),item.has_flag("ITEMS_FIRST"),cx);
+                }else{self.launch(&target,None,false,cx);}
+            },
             MenuAction::Command(command)=>{
                 if let Err(e)=shell_port::execute_command(&command){self.error=Some(e);}else if let Some(h)=&self.hook{h.dismiss();}
             }
@@ -303,7 +308,9 @@ impl Menu{
         }).detach();
     }
     fn recent(&self)->Vec<Node>{
-        if self.settings.integer("RecentPrograms",1)!=1{return Vec::new();}
+        match self.settings.integer("RecentPrograms",1){
+            1=>{},2=>return self.catalog.frequent.clone(),_=>return Vec::new(),
+        }
         let max=self.settings.integer("MaxRecentPrograms",10).unsigned_abs().min(40)as usize;
         self.settings.recent.visible(max,|id|{
             self.catalog.search.iter().find(|n|(n.target().eq_ignore_ascii_case(id)||id.strip_prefix("APP:").is_some_and(|appid|n.appid.as_ref().is_some_and(|a|a.eq_ignore_ascii_case(appid))))&&(!n.item.primary.is_modern||self.settings.boolean("RecentMetroApps",true))&&!self.catalog.pinned.iter().any(|p|p.target().eq_ignore_ascii_case(id))).cloned()
@@ -360,7 +367,7 @@ impl Menu{
         panel=panel.child(styles).child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
-        for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchMetroSettings","搜索现代设置"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
+        for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
             let enabled=self.settings.boolean(key,true);
             panel=panel.child(div().w_full().flex().items_center().justify_between().child(label)
                 .child(control(format!("setting-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
@@ -369,9 +376,13 @@ impl Menu{
             .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
             .child(control("recent-on","最近启动",self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
             .child(control("recent-clear","清空历史",false,cx.listener(|this,_,_,cx|{this.settings.recent.clear();this.persist();cx.notify();}))));
-        if self.settings.integer("RecentPrograms",1)==2{
-            panel=panel.child(div().text_sm().child("常用程序模式的 Windows UserAssist 适配尚未完成。"));
-        }
+        panel=panel.child(control("frequent-programs","常用程序（Windows 使用记录）",self.settings.integer("RecentPrograms",1)==2,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(2),cx))));
+        panel=panel.child(control("customize","自定义菜单",false,cx.listener(|this,_,window,cx|{
+            let key=match this.settings.style(){MenuStyle::Classic1=>"MenuItems1",MenuStyle::Classic2=>"MenuItems2",MenuStyle::Win7=>"MenuItems7"};
+            let text=this.settings.text(key).unwrap_or_default();
+            let editor=cx.new(|cx|TextareaState::new(window,cx).rows(13).default_value(text));
+            this.navigate(Page::Customize(key.to_owned(),editor),cx);
+        })));
         panel=panel.child(div().flex().gap_2().child(control("open-settings-file","打开配置文件",false,cx.listener(|this,_,_,cx|{
             this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
         }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
@@ -384,7 +395,7 @@ impl Menu{
 }
 impl Render for Menu {
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let query=self.search.read(cx).value().to_string();let searching=!query.trim().is_empty();
+        let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty();
         let layout=self.settings.menu();
         let mut body=div().id("menu-body").flex_1().min_h(px(0.)).overflow_y_scroll();
         if searching{
@@ -418,7 +429,7 @@ impl Render for Menu {
                     if self.settings.boolean("EnableDragDrop",true){pinned=pinned.on_drop(cx.listener(|this,drag:&DragItem,_,cx|{if !drag.pinned{this.pin_change(drag.node.clone(),false,cx);}}));}
                     left=left.child(pinned);
                     if !layout.no_implicit_recent&&!recent.is_empty(){
-                        left=left.child(div().text_lg().child("最近使用"));
+                        left=left.child(div().text_lg().child(if self.settings.integer("RecentPrograms",1)==2{"常用程序"}else{"最近使用"}));
                         for (i,n) in recent.iter().enumerate(){left=left.child(self.node_row(n,false,format!("recent-{i}"),false,cx));}
                     }
                     let mut right=div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba(0x293c4455));
@@ -433,16 +444,34 @@ impl Render for Menu {
                     if layout.style!=MenuStyle::Classic1{columns=columns.child(right);}
                     body=body.child(columns);
                 }
-                Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_)=>{
-                    let nodes=match &self.page{Page::Programs=>self.catalog.programs.clone(),Page::Apps=>self.catalog.apps.clone(),Page::Recent=>self.recent(),Page::Folder(_,nodes)=>nodes.clone(),_=>Vec::new()};
+                Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_,_,_)=>{
+                    let nodes=match &self.page{Page::Programs=>self.catalog.programs.clone(),Page::Apps=>self.catalog.apps.clone(),Page::Recent=>self.recent(),Page::Folder(_,nodes,_,_)=>nodes.clone(),_=>Vec::new()};
                     let mut list=div().flex().flex_col().p_2().gap_1();
+                    if let Page::Folder(_,_,items,true)=&self.page{
+                        for (i,item) in items.iter().enumerate(){list=list.child(self.command_row(item,format!("folder-command-{i}"),cx));}
+                    }
                     for (i,n) in nodes.iter().enumerate(){list=list.child(self.node_row(n,false,format!("program-{i}"),false,cx));}
+                    if let Page::Folder(_,_,items,false)=&self.page{
+                        for (i,item) in items.iter().enumerate(){list=list.child(self.command_row(item,format!("folder-command-{i}"),cx));}
+                    }
                     if matches!(self.page,Page::Programs)&&self.settings.boolean("AllProgramsMetro",true){list=list.child(control("packaged-apps","应用 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx))));}
                     if nodes.is_empty(){list=list.child(if self.loading{"正在加载…"}else{"没有项目"});}
                     body=body.child(list);
                 }
                 Page::Commands(_,items)=>{body=body.child(div().flex().flex_col().p_2().children(items.iter().enumerate().map(|(i,item)|self.command_row(item,format!("submenu-{i}"),cx)).collect::<Vec<_>>()));}
                 Page::Settings=>{body=body.child(self.settings_ui(cx));}
+                Page::Customize(key,editor)=>{
+                    let key=key.clone();let editor=editor.clone();
+                    body=body.child(div().p_3().flex().flex_col().gap_2()
+                        .child(div().text_sm().child("编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"))
+                        .child(Textarea::new(&editor))
+                        .child(control("apply-layout","应用菜单",true,cx.listener(move|this,_,_,cx|{
+                            let text=editor.read(cx).value().to_string();
+                            if text.len()>256*1024||text.contains('\0'){this.error=Some("菜单配置过长或包含无效字符".into());cx.notify();return;}
+                            this.set(&key,SettingValue::Text(text),cx);
+                            this.back(cx);
+                        }))));
+                }
                 Page::Jumps(_,groups)=>{
                     let mut list=div().p_2().flex().flex_col().gap_2();
                     if groups.is_empty(){list=list.child("没有可用的最近或常用文档");}
@@ -471,7 +500,10 @@ impl Render for Menu {
         if !searching&&!matches!(self.page,Page::Home){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
-        shell=shell.child(Input::new(&self.search)).child(body);
+        if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Customize(_, _)){
+            shell=shell.child(Input::new(&self.search));
+        }
+        shell=shell.child(body);
         if let Some((node,pinned))=&self.context{
             let mut actions=div().rounded_lg().p_3().bg(rgba(0x253d47ee)).flex().flex_col().gap_2().child(div().text_sm().child(node.name().to_owned()));
             let n=node.clone();let pin=*pinned;
@@ -479,6 +511,9 @@ impl Render for Menu {
                 .child(control("context-pin",if pin{"取消固定"}else{"固定到开始菜单"},false,cx.listener(move|this,_,_,cx|this.pin_change(n.clone(),pin,cx))))
                 .child({let target=node.target().to_owned();control("context-admin","以管理员身份运行",false,cx.listener(move|this,_,_,cx|this.launch(&target,None,true,cx)))})
                 .child({let target=node.target().to_owned();control("context-location","打开文件位置",false,cx.listener(move|this,_,_,cx|{if let Err(e)=shell_port::open_location(&target){this.error=Some(e);}cx.notify();}))})
+                .child({let target=node.target().to_owned();control("context-properties","属性",false,cx.listener(move|this,_,_,cx|{
+                    if let Err(e)=shell_port::properties(&target){this.error=Some(e);}else{this.context=None;if let Some(h)=&this.hook{h.dismiss();}}cx.notify();
+                }))})
                 .child(control("context-close","关闭",false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
             if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
                 let n=node.clone();actions=actions.child(control("context-jumps","跳转列表 ›",false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
@@ -491,6 +526,7 @@ impl Render for Menu {
                     .child(control("cancel-power","取消",false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
                     .child(control("confirm-power","确认",true,cx.listener(move|this,_,_,cx|{this.confirmation=None;if let Err(e)=shell_port::execute_power(power){this.error=Some(e);}cx.notify();})))));
         }
+        if let Some(warning)=self.catalog.warnings.first(){shell=shell.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
         if let Some(error)=&self.error{shell=shell.child(div().text_sm().text_color(rgb(0xffb6a5)).child(error.clone()));}
         if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
         let user=std::env::var("USERNAME").unwrap_or_else(|_|"当前用户".into());

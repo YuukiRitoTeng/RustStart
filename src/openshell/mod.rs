@@ -8,3 +8,5 @@ pub mod menu_history;
 pub mod commands;
 pub mod runtime_settings;
 pub mod search_match;
+
+pub mod user_assist;

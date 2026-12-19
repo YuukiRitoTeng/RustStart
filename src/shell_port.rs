@@ -84,7 +84,7 @@ impl Node{
 }
 #[derive(Default)]
 pub struct Catalog{
-    pub pinned:Vec<Node>,pub programs:Vec<Node>,pub apps:Vec<Node>,pub search:Vec<Node>,pub settings:Vec<Node>,
+    pub pinned:Vec<Node>,pub programs:Vec<Node>,pub apps:Vec<Node>,pub search:Vec<Node>,pub settings:Vec<Node>,pub frequent:Vec<Node>,
     pub warnings:Vec<String>,
 }
 fn appid(item:&IShellItem)->Option<String>{
@@ -192,6 +192,12 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
                 if let Ok(items)=list(&n.roots(),false,false,&settings,n.target()){todo.extend(items.into_iter().map(|n|(n,depth+1)));}
             }
         }else if seen.insert(n.target().to_lowercase()){catalog.search.push(n);}
+    }
+    if settings.integer("RecentPrograms",1)==2 {
+        match frequent(&catalog,&settings){
+            Ok(items)=>catalog.frequent=items,
+            Err(e)=>catalog.warnings.push(format!("无法读取常用程序：{e}")),
+        }
     }
     Ok(catalog)
 }
@@ -306,10 +312,10 @@ pub fn search_uri(query:&str)->String{
     }
     uri
 }
-pub fn indexed_search(query:String,cancel:std::sync::Arc<std::sync::atomic::AtomicU64>,request:u64)->Result<Vec<Entry>,String>{
+pub fn indexed_search(query:String,contents:bool,cancel:std::sync::Arc<std::sync::atomic::AtomicU64>,request:u64)->Result<Vec<Entry>,String>{
     use std::sync::atomic::Ordering;
     let _apartment=Apartment::new()?;
-    let folder=parse(&search_uri(&query))?;
+    let folder=structured_search_folder(&query,contents)?;
     let e:IEnumShellItems=result(unsafe{folder.BindToHandler(None,&BHID_EnumItems)})?;
     let mut out=Vec::new();
     while out.len()<80 && cancel.load(Ordering::Acquire)==request{
@@ -318,9 +324,107 @@ pub fn indexed_search(query:String,cancel:std::sync::Arc<std::sync::atomic::Atom
         if count==0{break;}
         if let Some(item)=row[0].take(){
             if let (Some(name),Some(target))=(display(&item,SIGDN_NORMALDISPLAY),display(&item,SIGDN_DESKTOPABSOLUTEPARSING)){
-                out.push(Entry::new(name,target,Kind::File));
+                if let Some(path)=display(&item,SIGDN_FILESYSPATH) {
+                    out.push(Entry::new(name,path,Kind::File));
+                }else if !target.starts_with("search-ms:"){out.push(Entry::new(name,target,Kind::File));}
             }
         }
     }
     Ok(out)
+}
+
+fn user_assist_records(key:&str)->Result<HashMap<String,ruststart::openshell::user_assist::Usage>,String>{
+    use windows::Win32::{Foundation::{ERROR_SUCCESS,ERROR_MORE_DATA,ERROR_NO_MORE_ITEMS},System::Registry::*};
+    use ruststart::openshell::user_assist::{rot13,usage};
+    struct Key(HKEY);
+    impl Drop for Key{fn drop(&mut self){let _=unsafe{RegCloseKey(self.0)};}}
+    let mut handle=HKEY::default();
+    let status=unsafe{RegOpenKeyExW(HKEY_CURRENT_USER,PCWSTR(wide(key).as_ptr()),None,KEY_READ,&mut handle)};
+    if status!=ERROR_SUCCESS{return Err(format!("UserAssist registry error {}",status.0));}
+    let handle=Key(handle);let mut records=HashMap::new();
+    for index in 0..100_000u32 {
+        let mut name=[0u16;4096];let mut n=name.len()as u32;
+        let mut data=[0u8;72];let mut len=data.len()as u32;let mut typ=0;
+        let status=unsafe{RegEnumValueW(handle.0,index,Some(PWSTR(name.as_mut_ptr())),&mut n,None,Some(&mut typ),Some(data.as_mut_ptr()),Some(&mut len))};
+        if status==ERROR_NO_MORE_ITEMS{break;}
+        if status==ERROR_MORE_DATA{continue;}
+        if status!=ERROR_SUCCESS{return Err(format!("UserAssist enumeration error {}",status.0));}
+        if typ!=REG_BINARY.0||len!=72||n==0||n as usize>name.len(){continue;}
+        let Some(value)=usage(&data)else{continue;};
+        let identity=rot13(&String::from_utf16_lossy(&name[..n as usize]));
+        records.insert(identity,value);
+    }
+    Ok(records)
+}
+fn expand_user_assist_path(identity:&str)->String {
+    if let Some((guid,suffix))=identity.split_once('}'){
+        if let Some(guid)=guid.strip_prefix('{') {
+            let hex=guid.replace('-',"");
+            if let Ok(id)=u128::from_str_radix(&hex,16) {
+                if let Ok(path)=folder_path(&GUID::from_u128(id)){
+                    return path.join(suffix.trim_start_matches(['\\','/'])).to_string_lossy().into_owned();
+                }
+            }
+        }
+    }
+    identity.to_owned()
+}
+fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String>{
+    use ruststart::openshell::user_assist::{order,ignored_link,Usage};
+    let base=r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist";
+    let app=user_assist_records(&format!("{base}\\{{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}}\\Count"))?;
+    let links=user_assist_records(&format!("{base}\\{{F4E57C4B-2036-45F0-A9AB-443BCFE33D9F}}\\Count"))?;
+    let app:HashMap<_,_>=app.into_iter().map(|(id,u)|(id.to_lowercase(),u)).collect();
+    let links:HashMap<_,_>=links.into_iter().map(|(id,u)|(expand_user_assist_path(&id).to_lowercase(),u)).collect();
+    let mut ranked:Vec<(&Node,Usage)>=Vec::new();
+    for n in &catalog.search{
+        if n.folder()||n.item.primary.is_desktop_app||n.item.primary.is_modern&&!settings.boolean("RecentMetroApps",true)||ignored_link(n.name()){continue;}
+        if catalog.pinned.iter().any(|p|p.target().eq_ignore_ascii_case(n.target())||p.appid.as_ref().zip(n.appid.as_ref()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b))){continue;}
+        let link=links.get(&n.target().to_lowercase()).copied();
+        let id=n.appid.as_ref().and_then(|id|app.get(&id.to_lowercase()).copied());
+        let usage=match (link,id){
+            (Some(a),Some(b))=>Usage{rank:a.rank.max(b.rank),timestamp:a.timestamp.max(b.timestamp)},
+            (Some(a),None)=>a,(None,Some(b))=>b,(None,None)=>continue,
+        };
+        ranked.push((n,usage));
+    }
+    ranked.sort_by(|(a,ar),(b,br)|order(*ar,*br).then_with(||a.name().cmp(b.name())));
+    let mut seen=HashSet::new();
+    Ok(ranked.into_iter().filter_map(|(n,_)|{
+        let id=n.appid.as_deref().unwrap_or(n.target()).to_lowercase();
+        seen.insert(id).then(||n.clone())
+    }).take(settings.integer("MaxRecentPrograms",10).unsigned_abs().min(40)as usize).collect())
+}
+
+fn structured_search_folder(query:&str,contents:bool)->Result<IShellItem,String>{
+    use windows::Win32::{Globalization::GetUserDefaultUILanguage,System::Search::{IQueryParserManager,IQueryParser,ICondition,QueryParserManager}};
+    let manager:IQueryParserManager=result(unsafe{CoCreateInstance(&QueryParserManager,None,CLSCTX_INPROC_SERVER)})?;
+    let language=unsafe{GetUserDefaultUILanguage()};
+    let parser:IQueryParser=result(unsafe{manager.CreateLoadedParser(w!("SystemIndex"),language)})?;
+    result(unsafe{manager.InitializeOptions(false,true,&parser)})?;
+    let query=if contents{query.to_owned()}else{format!("System.FileName:({query})")};
+    let solution=result(unsafe{parser.Parse(PCWSTR(wide(&query).as_ptr()),None)})?;
+    let mut condition:Option<ICondition>=None;
+    result(unsafe{solution.GetQuery(Some(&mut condition),None)})?;
+    let condition=condition.ok_or("Windows Search 未返回查询条件")?;
+    // CLSID_SearchFolderItemFactory, Windows SDK shobjidl.idl.
+    let clsid=GUID::from_u128(0x14010e02_bbbd_41f0_88e3_eda371216584);
+    let factory:ISearchFolderItemFactory=result(unsafe{CoCreateInstance(&clsid,None,CLSCTX_INPROC_SERVER)})?;
+    result(unsafe{factory.SetCondition(&condition)})?;
+    // SDK default scope is the current profile. Full SystemIndex SQL and
+    // alternate scopes from the original SearchManager remain to be ported.
+    result(unsafe{factory.GetShellItem()})
+}
+pub fn properties(target:&str)->Result<(),String>{
+    let _apartment=Apartment::new()?;
+    let item=parse(target)?;
+    let id=result(unsafe{SHGetIDListFromObject(&item)})?;
+    let mut exec=SHELLEXECUTEINFOW{
+        cbSize:std::mem::size_of::<SHELLEXECUTEINFOW>()as u32,
+        fMask:SEE_MASK_INVOKEIDLIST,lpVerb:w!("properties"),lpIDList:id.cast(),nShow:1,
+        ..Default::default()
+    };
+    let res=result(unsafe{ShellExecuteExW(&mut exec)});
+    unsafe{CoTaskMemFree(Some(id.cast()))};
+    res
 }

@@ -292,15 +292,23 @@ pub fn execute_command(command:&str)->Result<(),String>{
     else{let end=command.find(char::is_whitespace).unwrap_or(command.len());(&command[..end],command[end..].trim())};
     platform::launch_args(target,(!args.is_empty()).then_some(args),false)
 }
-pub fn execute_power(power:ruststart::openshell::commands::PowerCommand)->Result<(),String>{
+pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Option<windows::Win32::Foundation::HWND>)->Result<(),String>{
     use ruststart::openshell::commands::PowerCommand::*;
     match power{
         Lock=>platform::Power::Lock.execute(),Sleep=>platform::Power::Sleep.execute(),
         LogOff=>platform::Power::SignOut.execute(),Restart=>platform::Power::Restart.execute(),
         Shutdown=>platform::Power::Shutdown.execute(),Hibernate=>platform::hibernate(),
-        SwitchUser|Disconnect=>platform::launch("tsdiscon.exe",false),
-        RestartNoUpdate|ShutdownNoUpdate=>Err("Windows 11 当前没有经过验证的跳过更新关机接口；不会替换为普通关机".into()),
-        MonitorOff=>Err("显示器电源控制尚未通过实机验证，暂不发送系统广播".into()),
+        SwitchUser|Disconnect=>result(unsafe{windows::Win32::System::RemoteDesktop::WTSDisconnectSession(None,u32::MAX,false)}),
+        RestartNoUpdate=>shutdown_without_updates(true),
+        ShutdownNoUpdate=>shutdown_without_updates(false),
+        MonitorOff=>{
+            use windows::Win32::{Foundation::{WPARAM,LPARAM},UI::WindowsAndMessaging::{DefWindowProcW,WM_SYSCOMMAND,SC_MONITORPOWER}};
+            let owner=owner.ok_or("无法取得 RustStart 窗口")?;
+            // The default window procedure handles the display power command
+            // on our own HWND, rather than broadcasting to taskbar windows.
+            let _=unsafe{DefWindowProcW(owner,WM_SYSCOMMAND,WPARAM(SC_MONITORPOWER as usize),LPARAM(2))};
+            Ok(())
+        },
         ShutdownDialog=>Err("请选择具体电源操作".into()),
     }
 }
@@ -427,4 +435,94 @@ pub fn properties(target:&str)->Result<(),String>{
     let res=result(unsafe{ShellExecuteExW(&mut exec)});
     unsafe{CoTaskMemFree(Some(id.cast()))};
     res
+}
+
+/// Ask the real Shell for its complete contextual verbs (including installed
+/// Shell extensions). The temporary owner is a RustStart-owned tool window on
+/// a separate STA thread: neither Explorer nor the taskbar is subclassed.
+pub fn native_context(target:&str)->Result<bool,String>{
+    use windows::{core::{PCSTR,PSTR},Win32::{Foundation::{HWND,POINT,WPARAM,LPARAM,LRESULT},System::Com::COINIT_APARTMENTTHREADED,UI::WindowsAndMessaging::*}};
+    let hr=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
+    result(hr.ok())?;
+    let _apartment=Apartment(true);
+    let item=parse(target)?;
+    let menu:IContextMenu=result(unsafe{item.BindToHandler(None,&BHID_SFUIObject)})?;
+    struct ContextForwarder {v3:Option<IContextMenu3>,v2:Option<IContextMenu2>}
+    unsafe extern "system" fn forward(hwnd:HWND,msg:u32,wp:WPARAM,lp:LPARAM,_:usize,data:usize)->LRESULT{
+        // The state remains alive on this same thread until the subclass is
+        // removed, including the modal TrackPopupMenuEx dispatch loop.
+        let state=unsafe{&*(data as *const ContextForwarder)};
+        if matches!(msg,WM_INITMENUPOPUP|WM_DRAWITEM|WM_MEASUREITEM|WM_MENUCHAR){
+            if let Some(v3)=&state.v3{
+                let mut value=LRESULT(0);
+                if unsafe{v3.HandleMenuMsg2(msg,wp,lp,Some(&mut value))}.is_ok(){return value;}
+            }else if let Some(v2)=&state.v2{
+                if msg!=WM_MENUCHAR&&unsafe{v2.HandleMenuMsg(msg,wp,lp)}.is_ok(){return LRESULT(0);}
+            }
+        }
+        unsafe{DefSubclassProc(hwnd,msg,wp,lp)}
+    }
+    struct Owner(HWND);
+    impl Drop for Owner{fn drop(&mut self){let _=unsafe{DestroyWindow(self.0)};}}
+    struct Popup(HMENU);
+    impl Drop for Popup{fn drop(&mut self){let _=unsafe{DestroyMenu(self.0)};}}
+    let state=ContextForwarder{v3:menu.cast().ok(),v2:menu.cast().ok()};
+    let mut cursor=POINT::default();
+    result(unsafe{GetCursorPos(&mut cursor)})?;
+    let owner=Owner(result(unsafe{CreateWindowExW(WS_EX_TOOLWINDOW,w!("STATIC"),w!(""),WS_POPUP,
+        cursor.x,cursor.y,1,1,None,None,None,None)})?);
+    let popup=Popup(result(unsafe{CreatePopupMenu()})?);
+    let query=unsafe{menu.QueryContextMenu(popup.0,0,1,0x7fff,CMF_NORMAL)};
+    result(query.ok())?;
+    // Keep taskbar integration out of this product. Suppress known canonical
+    // taskbar modification verbs, never rely on localized labels.
+    let mut excluded=HashSet::new();
+    let count=(query.0 as u32&0xffff).min(0x7fff);
+    for offset in 0..count {
+        let mut verb=[0u16;256];
+        if unsafe{menu.GetCommandString(offset as usize,GCS_VERBW,None,PSTR(verb.as_mut_ptr().cast()),verb.len()as u32)}.is_ok(){
+            let value=String::from_utf16_lossy(&verb[..verb.iter().position(|c|*c==0).unwrap_or(verb.len())]).to_ascii_lowercase();
+            if matches!(value.as_str(),"taskbarpin"|"taskbarunpin"|"pintotaskbar"|"unpinfromtaskbar") {
+                excluded.insert(offset+1);
+                let _=unsafe{DeleteMenu(popup.0,offset+1,MF_BYCOMMAND)};
+            }
+        }
+    }
+    let mut selected=0;
+    if unsafe{SetWindowSubclass(owner.0,Some(forward),1,&state as *const _ as usize)}.as_bool(){
+        unsafe{
+            let _=ShowWindow(owner.0,SW_SHOWNOACTIVATE);
+            let _=SetForegroundWindow(owner.0);
+            selected=TrackPopupMenuEx(popup.0,TPM_RETURNCMD.0|TPM_RIGHTBUTTON.0,cursor.x,cursor.y,owner.0,None).0;
+            let _=RemoveWindowSubclass(owner.0,Some(forward),1);
+        }
+    }else{return Err("无法安装 Shell 菜单消息处理器".into());}
+    if selected<=0{return Ok(false);}
+    if selected>0x7fff||excluded.contains(&(selected as u32)){return Err("Shell 返回无效或排除的菜单命令".into());}
+    // Use the numeric command offset returned by this exact IContextMenu.
+    let info=CMINVOKECOMMANDINFO{cbSize:std::mem::size_of::<CMINVOKECOMMANDINFO>()as u32,
+        hwnd:owner.0,lpVerb:PCSTR((selected-1)as usize as *const u8),nShow:1,..Default::default()};
+    result(unsafe{menu.InvokeCommand(&info)})?;
+    Ok(true)
+}
+
+fn shutdown_without_updates(restart:bool)->Result<(),String>{
+    use windows::Win32::{Foundation::{CloseHandle,GetLastError,HANDLE,LUID,ERROR_NOT_ALL_ASSIGNED},Security::*,System::{Shutdown::*,Threading::{GetCurrentProcess,OpenProcessToken}}};
+    // Request the existing token privilege only for this explicit action;
+    // no forced closure of other applications and no INSTALL_UPDATES flag.
+    struct Token(HANDLE);
+    impl Drop for Token{fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}
+    let mut handle=HANDLE::default();
+    result(unsafe{OpenProcessToken(GetCurrentProcess(),TOKEN_QUERY|TOKEN_ADJUST_PRIVILEGES,&mut handle)})?;
+    let token=Token(handle);
+    let mut luid=LUID::default();
+    result(unsafe{LookupPrivilegeValueW(None,w!("SeShutdownPrivilege"),&mut luid)})?;
+    let enable=TOKEN_PRIVILEGES{PrivilegeCount:1,Privileges:[LUID_AND_ATTRIBUTES{Luid:luid,Attributes:SE_PRIVILEGE_ENABLED}]};
+    let mut previous=TOKEN_PRIVILEGES::default();let mut size=0;
+    result(unsafe{AdjustTokenPrivileges(token.0,false,Some(&enable),std::mem::size_of::<TOKEN_PRIVILEGES>()as u32,Some(&mut previous),Some(&mut size))})?;
+    if unsafe{GetLastError()}==ERROR_NOT_ALL_ASSIGNED{return Err("系统策略未授予关机权限".into());}
+    let flags=if restart{SHUTDOWN_RESTART}else{SHUTDOWN_POWEROFF};
+    let code=unsafe{InitiateShutdownW(None,None,0,flags,SHTDN_REASON_MAJOR_APPLICATION|SHTDN_REASON_FLAG_PLANNED)};
+    let _=unsafe{AdjustTokenPrivileges(token.0,false,Some(&previous),0,None,None)};
+    if code==0{Ok(())}else{Err(format!("Windows 拒绝关机操作（{code}）"))}
 }

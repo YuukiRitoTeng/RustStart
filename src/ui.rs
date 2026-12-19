@@ -295,6 +295,25 @@ impl Menu{
             self.persist();self.refresh(cx);
         }
     }
+    fn native_context(&mut self,target:String,cx:&mut Context<Self>){
+        self.context=None;
+        if let Some(h)=&self.hook{h.dismiss();}
+        let (tx,rx)=async_channel::bounded(1);
+        match std::thread::Builder::new().name("ruststart-shell-context".into()).spawn(move||{
+            let _=tx.send_blocking(shell_port::native_context(&target));
+        }){
+            Ok(_)=>{cx.spawn(async move|this,cx|{
+                if let Ok(result)=rx.recv().await{
+                    let _=this.update(cx,|this,cx|{
+                        match result{Ok(true)=>this.refresh(cx), Ok(false)=>{},Err(e)=>this.error=Some(e)}
+                        cx.notify();
+                    });
+                }
+            }).detach();}
+            Err(e)=>self.error=Some(e.to_string()),
+        }
+        cx.notify();
+    }
     fn show_jumps(&mut self,n:Node,cx:&mut Context<Self>){
         let Some(id)=n.appid.clone()else{self.error=Some("无法取得应用模型 ID".into());cx.notify();return;};
         let title=format!("{} · 跳转列表",n.name());self.navigate(Page::Jumps(title.clone(),Vec::new()),cx);
@@ -528,6 +547,9 @@ impl Render for Menu {
                 .child({let target=node.target().to_owned();control("context-properties","属性",false,cx.listener(move|this,_,_,cx|{
                     if let Err(e)=shell_port::properties(&target){this.error=Some(e);}else{this.context=None;if let Some(h)=&this.hook{h.dismiss();}}cx.notify();
                 }))})
+                .child({let target=node.target().to_owned();control("context-native","更多系统操作",false,cx.listener(move|this,_,_,cx|{
+                    this.native_context(target.clone(),cx);
+                }))})
                 .child(control("context-close","关闭",false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
             if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
                 let n=node.clone();actions=actions.child(control("context-jumps","跳转列表 ›",false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
@@ -538,7 +560,12 @@ impl Render for Menu {
             shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()
                 .child(format!("确认{}？",power_label(power))).child(div().flex().gap_2()
                     .child(control("cancel-power","取消",false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
-                    .child(control("confirm-power","确认",true,cx.listener(move|this,_,_,cx|{this.confirmation=None;if let Err(e)=shell_port::execute_power(power){this.error=Some(e);}cx.notify();})))));
+                    .child(control("confirm-power","确认",true,cx.listener(move|this,_,window,cx|{
+                        this.confirmation=None;
+                        let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
+                        if let Err(e)=shell_port::execute_power(power,hwnd){this.error=Some(e);}else if let Some(h)=&this.hook{h.dismiss();}
+                        cx.notify();
+                    })))));
         }
         if let Some(warning)=self.catalog.warnings.first(){shell=shell.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
         if let Some(error)=&self.error{shell=shell.child(div().text_sm().text_color(rgb(0xffb6a5)).child(error.clone()));}

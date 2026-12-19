@@ -1,0 +1,61 @@
+name: Publish verified RustStart preview
+on:
+  push:
+    branches:
+      - release/v0.1.0-preview.1
+permissions:
+  actions: read
+  contents: write
+concurrency:
+  group: publish-ruststart-v0.1.0-preview.1
+  cancel-in-progress: false
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      SOURCE_SHA: dd84ed4556cfa857cd7f72012e5982a91036f0f3
+      SOURCE_RUN: "50509925072"
+      RELEASE_TAG: v0.1.0-preview.1
+    steps:
+      - name: Verify exact Windows validation run
+        shell: bash
+        run: |
+          set -euo pipefail
+          run_metadata=$(gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN")
+          jq -e --arg sha "$SOURCE_SHA" '.head_sha == $sha and .head_branch == "main" and .event == "push" and .workflow_id == 460517699' <<< "$run_metadata" >/dev/null
+          gh run watch "$SOURCE_RUN" --exit-status --interval 10
+          gh api "repos/$GH_REPO/actions/runs/$SOURCE_RUN" --jq '.conclusion' | grep -Fx success
+      - name: Download executable and calculate checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/ruststart-release"
+          cd "$RUNNER_TEMP/ruststart-release"
+          gh run download "$SOURCE_RUN" --name ruststart-preview-windows-x64 --dir .
+          test -s ruststart.exe
+          test "$(head -c 2 ruststart.exe)" = MZ
+          mv ruststart.exe RustStart-windows-x64.exe
+          sha256sum RustStart-windows-x64.exe > SHA256SUMS.txt
+      - name: Publish prerelease
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/ruststart-release"
+          cat > notes.md <<'NOTES'
+          首个开始菜单接管预览版（Windows x64，Rust + GPUI）。
+
+          - 已通过核心单元测试、Windows 全目标编译和 Release 构建。
+          - 双击 EXE 可打开独立预览，不会接管原生开始菜单。
+          - 执行 `./RustStart-windows-x64.exe --replace-start` 开启单独 Win 键及原生开始按钮左键接管。
+          - 不修改 Explorer、任务栏、注册表或其他快捷键；无法确认开始按钮时保留原生行为。
+          - 退出 RustStart 即可解除接管；如界面未显示，可通过任务管理器结束 RustStart 进程。
+          - 实机交互尚待验证：Win+E、Win+Shift+S、Win+X、Win+Tab、任务栏左右键点击以及多屏兼容性。
+
+          构建来源：`dd84ed4556cfa857cd7f72012e5982a91036f0f3`
+          [Windows CI](https://github.com/YuukiRitoTeng/RustStart/actions/runs/50509925072)
+          NOTES
+          gh release create "$RELEASE_TAG" RustStart-windows-x64.exe SHA256SUMS.txt --target "$SOURCE_SHA" --title "RustStart v0.1.0-preview.1" --prerelease --notes-file notes.md
+          gh release view "$RELEASE_TAG" --json url,isPrerelease,assets

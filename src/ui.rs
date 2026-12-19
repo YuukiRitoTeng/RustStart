@@ -538,7 +538,7 @@ impl Render for Menu {
                                     Err(e)=>{this.backup_notice=None;this.error=Some(e);}
                                 }
                                 cx.notify();
-                            })));
+                            }))));
                     if let Some(notice)=&self.backup_notice{panel=panel.child(notice.clone());}
                     body=body.child(panel);
                 }

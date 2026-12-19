@@ -20,7 +20,7 @@ pub fn instance_running()->bool{
     unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())}.is_ok()
 }
 pub fn signal_instance(action:InstanceAction)->bool{
-    let Ok(hwnd)=unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())}else{return false;};
+    let Ok(hwnd)=(unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())})else{return false;};
     unsafe{PostMessageW(Some(hwnd),INSTANCE_MSG,WPARAM(action as usize),LPARAM(0))}.is_ok()
 }
 unsafe extern "system" fn instance_proc(hwnd:HWND,message:u32,wp:WPARAM,lp:LPARAM)->LRESULT{

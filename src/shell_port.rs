@@ -3,7 +3,7 @@
 use crate::platform;
 use ruststart::{config_dir, Entry, Kind};
 use ruststart::openshell::{menu_history::{PinFolders,PinnedMode},programs_tree::{self,ProgramItem,ShellProgram,SavedOrder},runtime_settings::RuntimeSettings};
-use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},ptr};
+use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf}};
 use windows::{core::{GUID,Interface,PCWSTR,PWSTR,w},
     Win32::{Foundation::PROPERTYKEY,System::{SystemServices::SFGAO_FLAGS,Com::{CoInitializeEx,CoUninitialize,CoTaskMemFree,CoCreateInstance,COINIT_MULTITHREADED,CLSCTX_INPROC_SERVER,CLSCTX_LOCAL_SERVER,IPersistFile}},
     UI::Shell::{*,PropertiesSystem::PSGetPropertyKeyFromName}}};
@@ -491,7 +491,7 @@ pub fn native_context(target:&str)->Result<bool,String>{
             }
         }
     }
-    let mut selected=0;
+    let selected;
     if unsafe{SetWindowSubclass(owner.0,Some(forward),1,&state as *const _ as usize)}.as_bool(){
         unsafe{
             let _=ShowWindow(owner.0,SW_SHOWNOACTIVATE);

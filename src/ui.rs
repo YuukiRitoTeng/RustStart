@@ -564,7 +564,7 @@ impl Render for Menu {
                             let open=item.clone();let row=item.clone();
                             list=list.child(div().id(SharedString::from(format!("jump-{group}-{i}"))).px_3().py_2().rounded_md().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
                                 .child(item.label.clone())
-                                .on_click(cx.listener(move|this,_,_,cx|{
+                                .on_click(cx.listener(move|_this,_,_,cx|{
                                     let row=open.clone();let task=cx.background_spawn(async move{shell_port::open_jump(row)});
                                     cx.spawn(async move|this,cx|{
                                         let result=task.await;

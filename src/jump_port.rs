@@ -224,7 +224,7 @@ pub fn jumps(appid:String,max:u32)->Result<Vec<(String,Vec<JumpEntry>)>,String>{
     for (label,kind,cat,rows,private) in groups(&appid,max){
         let mut group=Vec::new();
         for i in 0..unsafe{rows.GetCount()}.unwrap_or(0).min(500){
-            let Ok(obj)=unsafe{rows.GetAt::<IUnknown>(i)}else{continue;};
+            let Ok(obj)=(unsafe{rows.GetAt::<IUnknown>(i)})else{continue;};
             let Some(row)=entry(&obj,&appid,kind,cat,private)else{continue;};
             if row.kind==JumpKind::Separator{group.push(row);continue;}
             if kind!=JumpKind::Tasks&&!seen.insert(row.identity()){continue;}
@@ -244,7 +244,7 @@ pub fn edit_jump(row:JumpEntry,op:JumpEdit)->Result<(),String>{
     for (_,kind,cat,items,private) in groups(&row.appid,40){
         if kind!=row.kind||cat!=row.category||private!=row.private{continue;}
         for i in 0..unsafe{items.GetCount()}.unwrap_or(0).min(500){
-            let Ok(obj)=unsafe{items.GetAt::<IUnknown>(i)}else{continue;};
+            let Ok(obj)=(unsafe{items.GetAt::<IUnknown>(i)})else{continue;};
             if !entry(&obj,&row.appid,kind,cat,private).is_some_and(|item|item.identity()==row.identity()){continue;}
             if !private&&op==JumpEdit::Remove{
                 let dest:IApplicationDestinations=result(unsafe{CoCreateInstance(&ApplicationDestinations,None,CLSCTX_INPROC_SERVER)})?;
@@ -268,7 +268,7 @@ pub fn open_jump(row:JumpEntry)->Result<(),String>{
     for (_,kind,cat,items,private) in groups(&row.appid,40){
         if kind!=row.kind||cat!=row.category||private!=row.private{continue;}
         for i in 0..unsafe{items.GetCount()}.unwrap_or(0).min(500){
-            let Ok(obj)=unsafe{items.GetAt::<IUnknown>(i)}else{continue;};
+            let Ok(obj)=(unsafe{items.GetAt::<IUnknown>(i)})else{continue;};
             if !entry(&obj,&row.appid,kind,cat,private).is_some_and(|item|item.identity()==row.identity()){continue;}
             if let Ok(item)=obj.cast::<IShellItem>(){
                 let id=result(unsafe{SHGetIDListFromObject(&item)})?;

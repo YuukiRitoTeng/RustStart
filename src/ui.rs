@@ -162,6 +162,7 @@ impl Menu{
             HookEvent::Toggle(anchor)=>{
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
                     if hooks::toggle_own_window(h.hwnd(),anchor){
+                        crate::menu_sound::play(&self.settings,"SoundMain");
                         self.page=if self.settings.style()==MenuStyle::Win7&&self.settings.integer("ProgramsStyle",1)==1&&self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.tree_children.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);});
                         if self.settings.integer("SearchBox",1)==1&&self.settings.boolean("SearchSelect",true){self.search.update(cx,|state,cx|state.focus(window,cx));}else{self.menu_focus.focus(window,cx);}
@@ -307,6 +308,7 @@ impl Menu{
         output
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
+        if matches!(page,Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_,_,_)|Page::Commands(_,_)|Page::Jumps(_,_)){crate::menu_sound::play(&self.settings,"SoundPopup");}
         self.folder_ticket=self.folder_ticket.wrapping_add(1);
         self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;self.selected=0;cx.notify();
     }
@@ -314,6 +316,7 @@ impl Menu{
         self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
     }
     fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
+        crate::menu_sound::play(&self.settings,"SoundCommand");
         let result=if let Some(id)=target.strip_prefix("ruststart-setting:"){
             self.catalog.modern_settings.iter().find(|s|s.filename==id).ok_or("找不到系统设置入口".to_owned()).and_then(crate::modern_port::open)
         }else{platform::launch_args(target,args,admin)};
@@ -357,6 +360,7 @@ impl Menu{
         if !node.folder(){self.node_click(node,cx);return;}
         let key=node.target().to_owned();
         if self.tree_children.remove(&key).is_some(){cx.notify();return;}
+        crate::menu_sound::play(&self.settings,"SoundPopup");
         self.tree_ticket=self.tree_ticket.wrapping_add(1);
         let ticket=self.tree_ticket;
         self.tree_children.insert(key.clone(),(ticket,None));
@@ -450,7 +454,7 @@ impl Menu{
         });
         cx.spawn(async move|this,cx|{
             let errors=task.await;
-            let _=this.update(cx,|this,cx|{this.error=(!errors.is_empty()).then(||errors.join("；"));this.refresh(cx);});
+            let _=this.update(cx,|this,cx|{if errors.is_empty(){crate::menu_sound::play(&this.settings,"SoundDrop");}this.error=(!errors.is_empty()).then(||errors.join("；"));this.refresh(cx);});
         }).detach();
     }
     fn prepare_file_edit(&mut self,node:Node,rename:bool,window:&mut Window,cx:&mut Context<Self>){
@@ -487,7 +491,7 @@ impl Menu{
         }){
             Ok(_)=>{cx.spawn(async move|this,cx|{
                 if let Ok(result)=rx.recv().await{let _=this.update(cx,|this,cx|{
-                    match result{Ok(())=>this.refresh(cx),Err(e)=>this.error=Some(e)}
+                    match result{Ok(())=>{crate::menu_sound::play(&this.settings,"SoundDrop");this.refresh(cx)},Err(e)=>this.error=Some(e)}
                     cx.notify();
                 });}
             }).detach();}
@@ -504,6 +508,7 @@ impl Menu{
             let moved=order.remove(from);
             let to=order.iter().position(|v|*v==target).unwrap_or(order.len());order.insert(to,moved);
             self.settings.order.insert("pinned".into(),order);
+            crate::menu_sound::play(&self.settings,"SoundDrop");
             self.persist();self.refresh(cx);
         }
     }
@@ -527,6 +532,7 @@ impl Menu{
         cx.notify();
     }
     fn open_jump(&mut self,row:JumpEntry,cx:&mut Context<Self>){
+        crate::menu_sound::play(&self.settings,"SoundCommand");
         let task=cx.background_spawn(async move{shell_port::open_jump(row)});
         cx.spawn(async move|this,cx|{
             let result=task.await;
@@ -816,6 +822,18 @@ impl Menu{
             .child(control("glass-less","−",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)-5).max(20);this.set("GlassOpacity",SettingValue::Int(value),cx);})))
             .child(format!("{}%",self.settings.integer("GlassOpacity",50).clamp(20,100)))
             .child(control("glass-more","+",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)+5).min(100);this.set("GlassOpacity",SettingValue::Int(value),cx);})))));
+        panel=panel.child(div().text_lg().child("菜单声音"));
+        for (key,label) in [("SoundMain","打开开始菜单"),("SoundPopup","展开子菜单"),("SoundCommand","执行命令"),("SoundDrop","拖放项目")]{
+            let value=self.settings.text(key).unwrap_or_default();
+            panel=panel.child(div().flex().gap_2().items_center().justify_between().child(div().flex_1().overflow_hidden().child(format!("{label}：{value}")))
+                .child(control(format!("sound-edit-{key}"),"编辑",false,cx.listener(move|this,_,window,cx|{
+                    let value=this.settings.text(key).unwrap_or_default();
+                    let input=cx.new(|cx|InputState::new(window,cx));
+                    input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
+                })))
+                .child(control(format!("sound-preview-{key}"),"试听",false,cx.listener(move|this,_,_,_|crate::menu_sound::play(&this.settings,key)))));
+        }
         panel=panel.child(div().text_lg().child("搜索框"));
         let mut modes=div().flex().gap_2();
         for (value,label) in [(0,"隐藏"),(1,"普通"),(2,"Tab 激活")]{

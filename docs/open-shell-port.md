@@ -34,7 +34,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 移植原项目 Automatic/DestinationList 私有 IID/ABI、固定/最近/常用、自定义、任务、去重、移除、固定及 Shell 原始执行；不支持私有接口时回退公共接口。必须在 Windows 11 逐项实测，不宣称已兼容 |
 | StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序、接收资源管理器文件/文件夹路径并创建 Shell Link；文件夹内明确选中的复制/移动通过 IFileOperation，创建快捷方式通过 Shell Link；完整 OLE PIDL、向外拖放及展开待移植 |
 | StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、F2 重命名、Delete/回收站确认、常见电源命令；原生 IContextMenu/2/3 系统扩展菜单从 GPUI 右键入口委托给 Shell（独立 STA、只使用自己的窗口）；新增显示器关闭、会话切换、无更新关机标志及权限恢复；仍需真实菜单操作与特殊命令验证。会话切换不写 HKLM UserSwitch，保留系统策略 |
-| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体、布尔选项、颜色、字体和边距；位图切片、所有皮肤选项/DPI、动画、声音及尺寸适配待移植 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体、布尔选项、颜色、字体和边距；位图切片、菜单打开、子菜单、命令及拖放声音（系统别名或 WAV）已接入；所有皮肤选项/DPI、动画及尺寸适配待移植（开始按钮 hover 声音不做） |
 | StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc、菜单方向/Home/End、Shift+F10，GPUI 焦点、Button 无障碍角色及名称；屏幕阅读器真实交互、触摸待验证/移植 |
 | StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 继承可回退的独立钩子，增加各入口原生/替代配置、显式原生菜单回退和工作区几何；仍须完整桌面验证，热键策略、生命周期等未齐 |
 | StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮左键通过低级鼠标钩子和只读 UI Automation 识别，存在不确定时保留系统原生行为；真实多屏、触控和其他快捷键回归待完成；外观替换、任务栏更改不做 |

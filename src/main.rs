@@ -18,6 +18,8 @@ mod modern_port;
 mod catalog_watch;
 #[cfg(windows)]
 mod skin_port;
+#[cfg(windows)]
+mod menu_sound;
 
 #[cfg(windows)]
 fn main() {

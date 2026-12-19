@@ -138,6 +138,6 @@ pub fn run() {
     gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
         gpui_kit::init(cx);
         let options = WindowOptions { window_bounds: Some(WindowBounds::centered(None,size(px(850.),px(650.)),cx)), window_background: WindowBackgroundAppearance::Blurred, ..Default::default() };
-        gpui_kit::open_window(options, cx, |window,cx| cx.new(|cx| Menu::new(window,cx))).expect("Unable to open RustStart preview");
+        gpui_kit::open_window(options, cx, |window,cx| cx.new(|cx| Menu::new(window,cx))).detach_and_log_err(cx);
     });
 }

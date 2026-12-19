@@ -1,0 +1,407 @@
+[
+  {
+    "command": "programs",
+    "id": "MENU_PROGRAMS",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Programs",
+      "FOLDERID_CommonPrograms"
+    ]
+  },
+  {
+    "command": "favorites",
+    "id": "MENU_FAVORITES",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Favorites"
+    ]
+  },
+  {
+    "command": "computer",
+    "id": "MENU_COMPUTER",
+    "executable": false,
+    "folders": [
+      "FOLDERID_ComputerFolder"
+    ]
+  },
+  {
+    "command": "recent_documents",
+    "id": "MENU_DOCUMENTS",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Recent"
+    ]
+  },
+  {
+    "command": "settings",
+    "id": "MENU_SETTINGS",
+    "executable": false,
+    "folders": []
+  },
+  {
+    "command": "search",
+    "id": "MENU_SEARCH",
+    "executable": false,
+    "folders": []
+  },
+  {
+    "command": "help",
+    "id": "MENU_HELP",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "run",
+    "id": "MENU_RUN",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "logoff",
+    "id": "MENU_LOGOFF",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "undock",
+    "id": "MENU_UNDOCK",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "monitor_off",
+    "id": "MENU_MONITOROFF",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "disconnect",
+    "id": "MENU_DISCONNECT",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "shutdown_box",
+    "id": "MENU_SHUTDOWN_BOX",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "user_files",
+    "id": "MENU_USERFILES",
+    "executable": false,
+    "folders": [
+      "FOLDERID_UsersFiles"
+    ]
+  },
+  {
+    "command": "user_documents",
+    "id": "MENU_USERDOCUMENTS",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Documents"
+    ]
+  },
+  {
+    "command": "user_pictures",
+    "id": "MENU_USERPICTURES",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Pictures"
+    ]
+  },
+  {
+    "command": "control_panel",
+    "id": "MENU_CONTROLPANEL",
+    "executable": false,
+    "folders": [
+      "FOLDERID_ControlPanelFolder"
+    ]
+  },
+  {
+    "command": "pc_settings",
+    "id": "MENU_PCSETTINGS",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "windows_security",
+    "id": "MENU_SECURITY",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "network_connections",
+    "id": "MENU_NETWORK",
+    "executable": false,
+    "folders": [
+      "FOLDERID_ConnectionsFolder"
+    ]
+  },
+  {
+    "command": "printers",
+    "id": "MENU_PRINTERS",
+    "executable": false,
+    "folders": [
+      "FOLDERID_PrintersFolder"
+    ]
+  },
+  {
+    "command": "taskbar_settings",
+    "id": "MENU_TASKBAR",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "programs_features",
+    "id": "MENU_FEATURES",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "menu_settings",
+    "id": "MENU_CLASSIC_SETTINGS",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "search_files",
+    "id": "MENU_SEARCH_FILES",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "search_printer",
+    "id": "MENU_SEARCH_PRINTER",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "search_computers",
+    "id": "MENU_SEARCH_COMPUTERS",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "search_people",
+    "id": "MENU_SEARCH_PEOPLE",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "sleep",
+    "id": "MENU_SLEEP",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "hibernate",
+    "id": "MENU_HIBERNATE",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "restart",
+    "id": "MENU_RESTART",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "restart_noupdate",
+    "id": "MENU_RESTART_NOUPDATE",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "shutdown",
+    "id": "MENU_SHUTDOWN",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "shutdown_noupdate",
+    "id": "MENU_SHUTDOWN_NOUPDATE",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "switch_user",
+    "id": "MENU_SWITCHUSER",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "lock",
+    "id": "MENU_LOCK",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "recent_programs",
+    "id": "MENU_RECENT_PROGRAMS",
+    "executable": false,
+    "folders": []
+  },
+  {
+    "command": "search_box",
+    "id": "MENU_SEARCH_BOX",
+    "executable": true,
+    "folders": []
+  },
+  {
+    "command": "apps",
+    "id": "MENU_APPS",
+    "executable": false,
+    "folders": []
+  },
+  {
+    "command": "fonts",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Fonts"
+    ]
+  },
+  {
+    "command": "desktop",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Desktop"
+    ]
+  },
+  {
+    "command": "admin",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_CommonAdminTools",
+      "FOLDERID_AdminTools"
+    ]
+  },
+  {
+    "command": "startup",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Startup",
+      "FOLDERID_CommonStartup"
+    ]
+  },
+  {
+    "command": "user_music",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Music"
+    ]
+  },
+  {
+    "command": "user_videos",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Videos"
+    ]
+  },
+  {
+    "command": "downloads",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Downloads"
+    ]
+  },
+  {
+    "command": "games",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Games"
+    ]
+  },
+  {
+    "command": "links",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Links"
+    ]
+  },
+  {
+    "command": "libraries",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_Libraries"
+    ]
+  },
+  {
+    "command": "lib_documents",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_DocumentsLibrary"
+    ]
+  },
+  {
+    "command": "lib_music",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_MusicLibrary"
+    ]
+  },
+  {
+    "command": "lib_pictures",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_PicturesLibrary"
+    ]
+  },
+  {
+    "command": "lib_videos",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_VideosLibrary"
+    ]
+  },
+  {
+    "command": "lib_tv",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_RecordedTVLibrary"
+    ]
+  },
+  {
+    "command": "homegroup",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_HomeGroup"
+    ]
+  },
+  {
+    "command": "network",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": [
+      "FOLDERID_NetworkFolder"
+    ]
+  },
+  {
+    "command": "devices",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": []
+  },
+  {
+    "command": "defaults",
+    "id": "MENU_CUSTOM",
+    "executable": false,
+    "folders": []
+  }
+]

@@ -1,0 +1,70 @@
+# Open-Shell → RustStart 源码移植基线
+
+**状态：移植进行中，不能作为开始菜单的完整替代品发布。** 旧版
+v0.1.0-preview.1 是可回退的实验记录，不是移植完成版本。
+
+基准：[Open-Shell v4.4.198](https://github.com/Open-Shell/Open-Shell-Menu/releases/tag/v4.4.198)，
+commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
+[`reference/open-shell/`](../reference/open-shell/README.md)。原始 C++ 不作为运行时依赖，
+所有运行时代码采用 Rust，界面采用 GPUI。保留功能行为，使用独立的透明菜单视觉风格。
+
+## 不变的范围
+
+- 仅替换开始菜单。原生任务栏（位置、大小、按钮视觉、样式、托盘等）及原生 Explorer 保留。
+- Open-Shell 原源码的任务栏自定义、替换开始按钮外观、ClassicExplorer、ClassicIE 不在本任务内；
+  定义留档，不含执行逻辑。
+- 开始按钮作为触发入口仍需接管；保留原生右键、所有其他系统组合键、触屏以及多屏支持。
+- 源项目中不再受当前 Windows 支持的能力，要根据系统能力判断禁用并解释；
+  不允许直接从配置、菜单及验收表删除。不能借“兼容性”名义移除仍可实现的功能。
+- 不向 Explorer 注入或修改其窗口。原项目 DLL 内的菜单调度、生命周期与输入语义保留，
+  Explorer 内的实现机制替换为独立 Rust 进程；等效性必须实机验证。
+- 禁止把源表存在、核心测试通过或构建成功表述为完成移植。
+
+## 源码功能对照（以源码文件为单位）
+
+| Open-Shell 源文件 | 对应工作 | 当前状态 |
+|---|---|---|
+| Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
+| StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据与核心解析实现；实际 GPUI 布局、翻译、命令路由和配置编辑待完成 |
+| StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；行为尚未移植 |
+| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、顺序核心已实现；Shell 枚举、GPUI 树交互、持久化待完成 |
+| StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录选择与 MRU 核心已实现；其余待移植 |
+| StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 待移植；不将旧实验 AppsFolder 枚举视为等效 |
+| StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 待移植；不以旧的有限目录扫描代替 |
+| StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 待移植 |
+| StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | 待移植 |
+| StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 待移植 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 重新实现，待移植 |
+| StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 待移植 |
+| StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 旧实验钩子仅作为技术候选，不宣称等效；需逐项迁移验证 |
+| StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮输入待实现；外观替换和任务栏更改不做 |
+| StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 待移植；不改 Explorer 进程或 Arke 的默认行为 |
+| StartMenuHelper/ModernSettings*.cpp | 现代设置枚举、命令及 Shell 集成 | 待移植 |
+| StartMenuDLL/LogManager.cpp, Lib/Translations.cpp, ResourceHelper.cpp, LanguageSettingsHelper.cpp | 诊断、资源、翻译、多语言、帮助 | 待移植 |
+| StartMenu/Legacy.cpp、安装/更新、兼容数据与策略 | 生命周期、兼容迁移、自启、卸载清理、升级及版本校验 | 待移植；老 OS 专属行为按 Windows 11 能力审核 |
+
+完整源文件路径及 blob hash 保存在 reference/open-shell/source-files.tsv。
+原始的 settings.json 保留其类型、组、默认值表达式和条件表达式；
+其中 RADIO/IMAGE 等声明记录不全是独立选项，不能说已实现 369 个功能。
+
+## 这次重写代码
+
+`src/openshell/` 已进入库的正式编译目标：
+- settings_text.rs：原配置语法（UTF-8/UTF-16LE、大小写、读取优先级、循环/深度限制、语言与条件、宏）。
+- catalog.rs：实际源表中的 58 条标准命令、35 条 Win7 表记录、369 条设置表记录。
+- custom_menu.rs：原始四份默认数据及三种样式的菜单转换、树构造、禁用项、列结构和搜索框去重。
+- programs_tree.rs：原始 UTF-16LE FNV-1a、用户与公共目录合并、保留双源文件夹和新应用状态、排序和现代 Apps 入口。
+- menu_history.rs：原始固定模式、固定目录选择、40 项 MRU、APP: 身份及删除/清空。
+- 测试随模块编入 cargo test --lib，输入为原始默认配置及边界用例。
+
+尚未把旧 GPUI 实验 UI 接到新核心：它仍然是旧预览，而不是完整的新菜单。
+新 UI 必须消费该真实菜单模型并实现 Open-Shell 对应交互，不另造精简的业务状态。
+固定目录默认隔离到 RustStart 自己的配置存储，不修改已存在的 Open-Shell 目录；
+实际 Shell link 创建、原生菜单导入与备份均需后续验证。原始默认固定行为并非“任选前 12 个应用”。
+
+## 进入可发布状态的验收条件
+
+1. 对照以上所有模块与原始设置清单，逐项记录代码入口、测试、系统限制、差异理由。
+2. GPUI 真实开始菜单、应用目录/固定、搜索、跳转列表、子菜单、上下文、拖放、设置、皮肤、系统命令全部可用。
+3. 在 Windows 11 实际桌面验证：仅开始入口被替换，所有任务栏行为及 Win+E、Win+Shift+S、Win+Tab、Win+X 等不受影响；退出后恢复原生。
+4. Windows CI、真实桌面交互和功能映射全部通过，才发布正式版本。不可把旧预览重新包装为移植版。

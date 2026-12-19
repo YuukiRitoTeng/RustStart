@@ -1,3 +1,4 @@
+pub mod openshell;
 pub mod trigger;
 
 use serde::{Deserialize, Serialize};

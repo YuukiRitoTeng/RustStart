@@ -7,6 +7,8 @@ mod platform;
 #[cfg(windows)]
 mod shell_port;
 #[cfg(windows)]
+mod jump_port;
+#[cfg(windows)]
 mod ui;
 
 #[cfg(windows)]

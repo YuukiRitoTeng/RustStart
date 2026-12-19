@@ -1,6 +1,6 @@
 //! GPUI Start menu driven by the migrated Open-Shell model. Native taskbar
 //! windows are never restyled or reparented.
-use crate::{hooks::{self,HookEvent,HookSession},platform,shell_port::{self,Catalog,Node,JumpEntry}};
+use crate::{hooks::{self,HookEvent,HookSession},platform,shell_port::{self,Catalog,Node,JumpEntry,JumpKind,JumpEdit}};
 use gpui_kit::{component::input::{Input,InputEvent,InputState},base::input::{Textarea,TextareaState},prelude::*,*};
 use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
@@ -38,6 +38,7 @@ struct Menu {
     page:Page,
     navigation:Vec<Page>,
     context:Option<(Node,bool)>,
+    jump_context:Option<JumpEntry>,
     confirmation:Option<PowerCommand>,
     indexed:Vec<Entry>,
     search_warning:Option<String>,
@@ -104,7 +105,7 @@ impl Menu{
             }
         }else{(None,None)};
         let mut this=Self{search,settings,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),
-            context:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
+            context:None,jump_context:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,hook,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);this
     }
@@ -113,11 +114,11 @@ impl Menu{
             HookEvent::Ready=>{self.hook_status=None;if let Some(h)=&self.hook{h.dismiss();}}
             HookEvent::Failed(e)=>{self.hook_status=Some(e);self.hook.take();}
             HookEvent::Warning(e)=>self.hook_status=Some(e),
-            HookEvent::Dismiss=>{self.context=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
+            HookEvent::Dismiss=>{self.context=None;self.jump_context=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
             HookEvent::Toggle(anchor)=>{
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
                     if hooks::toggle_own_window(h.hwnd(),anchor){
-                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.confirmation=None;
+                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.jump_context=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);state.focus(window,cx);});
                         window.activate_window();
                         if !self.loading && self.last_refresh.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){self.refresh(cx);}
@@ -203,10 +204,10 @@ impl Menu{
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
         self.folder_ticket=self.folder_ticket.wrapping_add(1);
-        self.navigation.push(self.page.clone());self.page=page;self.context=None;self.confirmation=None;self.selected=0;cx.notify();
+        self.navigation.push(self.page.clone());self.page=page;self.context=None;self.jump_context=None;self.confirmation=None;self.selected=0;cx.notify();
     }
     fn back(&mut self,cx:&mut Context<Self>){
-        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.context=None;self.confirmation=None;cx.notify();
+        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.context=None;self.jump_context=None;self.confirmation=None;cx.notify();
     }
     fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
         match platform::launch_args(target,args,admin){
@@ -317,6 +318,9 @@ impl Menu{
     fn show_jumps(&mut self,n:Node,cx:&mut Context<Self>){
         let Some(id)=n.appid.clone()else{self.error=Some("无法取得应用模型 ID".into());cx.notify();return;};
         let title=format!("{} · 跳转列表",n.name());self.navigate(Page::Jumps(title.clone(),Vec::new()),cx);
+        self.load_jumps(id,title,cx);
+    }
+    fn load_jumps(&mut self,id:String,title:String,cx:&mut Context<Self>){
         let ticket=self.folder_ticket;let maximum=self.settings.integer("MaxJumplists",10).clamp(1,40)as u32;
         let task=cx.background_spawn(async move{shell_port::jumps(id,maximum)});
         cx.spawn(async move|this,cx|{
@@ -511,8 +515,21 @@ impl Render for Menu {
                     for (group,items) in groups{
                         list=list.child(div().text_lg().child(group.clone()));
                         for (i,item) in items.iter().enumerate(){
-                            let target=item.target.clone();let args=item.arguments.clone();
-                            list=list.child(control(format!("jump-{group}-{i}"),item.label.clone(),false,cx.listener(move|this,_,_,cx|this.launch(&target,args.as_deref(),false,cx))));
+                            if item.kind==JumpKind::Separator{list=list.child(div().h(px(1.)).bg(rgba(0xc9d9e329)));continue;}
+                            let open=item.clone();let row=item.clone();
+                            list=list.child(div().id(SharedString::from(format!("jump-{group}-{i}"))).px_3().py_2().rounded_md().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
+                                .child(item.label.clone())
+                                .on_click(cx.listener(move|this,_,_,cx|{
+                                    let row=open.clone();let task=cx.background_spawn(async move{shell_port::open_jump(row)});
+                                    cx.spawn(async move|this,cx|{
+                                        let result=task.await;
+                                        let _=this.update(cx,|this,cx|{
+                                            match result{Ok(())=>if let Some(h)=&this.hook{h.dismiss();},Err(e)=>this.error=Some(e)}
+                                            cx.notify();
+                                        });
+                                    }).detach();
+                                }))
+                                .on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.jump_context=Some(row.clone());cx.notify();})));
                         }
                     }
                     body=body.child(list);
@@ -555,6 +572,26 @@ impl Render for Menu {
                 let n=node.clone();actions=actions.child(control("context-jumps","跳转列表 ›",false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
             }
             shell=shell.child(actions);
+        }
+        if let Some(row)=&self.jump_context{
+            let mut actions=div().p_2().rounded_md().bg(rgba(0x253d47ee)).flex().gap_2();
+            if !matches!(row.kind,JumpKind::Tasks|JumpKind::Separator){
+                for (op,label) in if !row.private{vec![(JumpEdit::Remove,"从列表移除")]}else if row.kind==JumpKind::Pinned{vec![(JumpEdit::Unpin,"取消固定")]}else{vec![(JumpEdit::Pin,"固定"),(JumpEdit::Remove,"从列表移除")]}{
+                    let row=row.clone();actions=actions.child(control(format!("jump-action-{op:?}"),label,false,cx.listener(move|this,_,_,cx|{
+                        let row=row.clone();let id=row.appid.clone();this.jump_context=None;
+                        let title=this.page.title();let ticket=this.folder_ticket;
+                        let task=cx.background_spawn(async move{shell_port::edit_jump(row,op)});
+                        cx.spawn(async move|this,cx|{
+                            let res=task.await;
+                            let _=this.update(cx,|this,cx|{
+                                match res{Ok(())=>if this.folder_ticket==ticket&&matches!(this.page,Page::Jumps(_, _)){this.load_jumps(id,title,cx);},Err(e)=>this.error=Some(e)}
+                                cx.notify();
+                            });
+                        }).detach();
+                    })));
+                }
+            }
+            shell=shell.child(actions.child(control("jump-context-close","关闭",false,cx.listener(|this,_,_,cx|{this.jump_context=None;cx.notify();}))));
         }
         if let Some(power)=self.confirmation{
             shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()

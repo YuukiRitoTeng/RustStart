@@ -31,7 +31,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；MFU 完整过滤、全部生命周期、键盘导航、策略及原行为待补齐 |
 | StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；实时刷新、新安装、完整打包应用及身份匹配待完成 |
 | StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、控制面板枚举、现代设置子集、Windows Search 结构化条件/搜索文件夹和取消机制已接入（当前用户范围）；内联结果需实测，原始全索引 SQL 和完整现代设置未移植 |
-| StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 公共 IApplicationDocumentLists 查询最近/常用、执行；固定、任务、自定义分组及编辑待移植 |
+| StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 移植原项目 Automatic/DestinationList 私有 IID/ABI、固定/最近/常用、自定义、任务、去重、移除、固定及 Shell 原始执行；不支持私有接口时回退公共接口。必须在 Windows 11 逐项实测，不宣称已兼容 |
 | StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序；跨进程 OLE 拖放、复制/移动及展开待移植 |
 | StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、常见电源命令；原生 IContextMenu/2/3 系统扩展菜单从 GPUI 右键入口委托给 Shell（独立 STA、只使用自己的窗口）；新增显示器关闭、会话切换、无更新关机标志及权限恢复；仍需真实菜单操作与特殊命令验证。会话切换不写 HKLM UserSwitch，保留系统策略 |
 | StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口，初步菜单布局、透明度、真实工作区多屏定位；完整皮肤、DPI、动画、声音及尺寸适配待移植 |
@@ -60,7 +60,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 本轮替换旧 GPUI 实验 UI，接到上述真实菜单模型：
 - commands.rs：原始 58 条命令的分派、系统命令与不支持项。
 - runtime_settings.rs：源声明类型及默认值、配置覆盖、菜单配置和固定顺序。
-- search_match.rs：Open-Shell 单词/词内匹配和核心测试。\n- user_assist.rs：原始 UserAssist 记录解码、排序权重、异常记录测试；通过只读 Shell 适配读取。
+- search_match.rs：Open-Shell 单词/词内匹配和核心测试。\n- jump_port.rs：原始跳转列表分组、私有接口精确 IID 查询、公共 API 回退和实际 Shell 命令执行。\n- user_assist.rs：原始 UserAssist 记录解码、排序权重、异常记录测试；通过只读 Shell 适配读取。
 - shell_port.rs：Shell 已知文件夹、应用目录、Shell Link、控制面板及公共跳转列表接口。
 - ui.rs：独立 GPUI 开始菜单、实际菜单项、多栏/分层导航、右键及拖放、异步加载和查询取消。
 

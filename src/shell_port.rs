@@ -6,12 +6,12 @@ use ruststart::openshell::{menu_history::{PinFolders,PinnedMode},programs_tree::
 use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},ptr};
 use windows::{core::{GUID,Interface,PCWSTR,PWSTR,w},
     Win32::{Foundation::PROPERTYKEY,System::{SystemServices::SFGAO_FLAGS,Com::{CoInitializeEx,CoUninitialize,CoTaskMemFree,CoCreateInstance,COINIT_MULTITHREADED,CLSCTX_INPROC_SERVER,CLSCTX_LOCAL_SERVER,IPersistFile}},
-    UI::Shell::{*,Common::IObjectArray,PropertiesSystem::PSGetPropertyKeyFromName}}};
+    UI::Shell::{*,PropertiesSystem::PSGetPropertyKeyFromName}}};
 
-fn result<T>(r:windows::core::Result<T>)->Result<T,String>{r.map_err(|e|e.to_string())}
-struct Apartment(bool);
+pub(crate) fn result<T>(r:windows::core::Result<T>)->Result<T,String>{r.map_err(|e|e.to_string())}
+pub(crate) struct Apartment(bool);
 impl Apartment {
-    fn new()->Result<Self,String>{
+    pub(crate) fn new()->Result<Self,String>{
         let hr=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)};
         // GPUI may already own an STA on its UI thread.
         if hr.0 as u32==0x80010106 {return Ok(Self(false));}
@@ -19,13 +19,13 @@ impl Apartment {
     }
 }
 impl Drop for Apartment{fn drop(&mut self){if self.0{unsafe{CoUninitialize()}}}}
-fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
-fn text(p:PWSTR)->Option<String>{
+pub(crate) fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
+pub(crate) fn text(p:PWSTR)->Option<String>{
     if p.0.is_null(){return None;}
     let s=unsafe{p.to_string().ok()};
     unsafe{CoTaskMemFree(Some(p.0.cast()))};s
 }
-fn display(item:&IShellItem,kind:SIGDN)->Option<String>{text(unsafe{item.GetDisplayName(kind)}.ok()?)}
+pub(crate) fn display(item:&IShellItem,kind:SIGDN)->Option<String>{text(unsafe{item.GetDisplayName(kind)}.ok()?)}
 fn parse(target:&str)->Result<IShellItem,String>{
     if target.contains('\0'){return Err("无效的 Shell 目标".into());}
     result(unsafe{SHCreateItemFromParsingName(PCWSTR(wide(target).as_ptr()),None)})
@@ -244,37 +244,7 @@ pub fn open_location(target:&str)->Result<(),String>{
     else{Err("该 Shell 项目没有可直接打开的文件位置".into())}
 }
 
-#[derive(Clone,Debug)]
-pub struct JumpEntry {pub label:String,pub target:String,pub arguments:Option<String>}
-pub fn jumps(id:String,max:u32)->Result<Vec<(String,Vec<JumpEntry>)>,String>{
-    let _apartment=Apartment::new()?;
-    if id.is_empty(){return Err("该应用没有可用的应用模型 ID".into());}
-    let lists:IApplicationDocumentLists=result(unsafe{CoCreateInstance(&ApplicationDocumentLists,None,CLSCTX_INPROC_SERVER)})?;
-    let id=wide(&id);result(unsafe{lists.SetAppID(PCWSTR(id.as_ptr()))})?;
-    let mut groups=Vec::new();
-    for (kind,label) in [(ADLT_RECENT,"最近"),(ADLT_FREQUENT,"常用")]{
-        let Ok(array):windows::core::Result<IObjectArray>=(unsafe{lists.GetList(kind,max.clamp(1,40))}) else{continue;};
-        let count=result(unsafe{array.GetCount()})?;
-        let mut rows=Vec::new();
-        for i in 0..count{
-            if let Ok(item) = unsafe{array.GetAt::<IShellItem>(i)}{
-                if let (Some(label),Some(target))=(display(&item,SIGDN_NORMALDISPLAY),display(&item,SIGDN_DESKTOPABSOLUTEPARSING)){
-                    rows.push(JumpEntry{label,target,arguments:None});
-                }
-            }else if let Ok(link)=unsafe{array.GetAt::<IShellLinkW>(i)}{
-                let mut path=[0u16;4096];let mut args=[0u16;4096];
-                if unsafe{link.GetPath(&mut path,ptr::null_mut(),0)}.is_ok(){
-                    let target=String::from_utf16_lossy(&path[..path.iter().position(|&c|c==0).unwrap_or(path.len())]);
-                    let _=unsafe{link.GetArguments(&mut args)};
-                    let args=String::from_utf16_lossy(&args[..args.iter().position(|&c|c==0).unwrap_or(args.len())]);
-                    if !target.is_empty(){let label=Path::new(&target).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||target.clone());rows.push(JumpEntry{label,target,arguments:Some(args)});}
-                }
-            }
-        }
-        if !rows.is_empty(){groups.push((label.into(),rows));}
-    }
-    Ok(groups)
-}
+pub use crate::jump_port::{JumpEntry,JumpKind,JumpEdit,jumps,edit_jump,open_jump};
 pub fn search_entry(n:&Node)->Entry{Entry{name:n.name().into(),target:n.target().into(),kind:Kind::App,icon:n.icon.clone()}}
 
 pub fn run_dialog()->Result<(),String>{

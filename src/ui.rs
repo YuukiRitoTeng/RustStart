@@ -24,6 +24,8 @@ impl Page {
 }
 #[derive(Clone)]
 struct DragItem { node:Node, pinned:bool }
+#[derive(Clone)]
+struct PendingDrop{paths:Vec<std::path::PathBuf>,destination:std::path::PathBuf}
 struct DragLabel(String);
 impl Render for DragLabel {
     fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{
@@ -49,6 +51,7 @@ struct Menu {
     navigation:Vec<Page>,
     context:Option<(Node,bool)>,
     jump_context:Option<JumpEntry>,
+    pending_drop:Option<PendingDrop>,
     confirmation:Option<PowerCommand>,
     indexed:Vec<Entry>,
     search_warning:Option<String>,
@@ -62,6 +65,8 @@ struct Menu {
     error:Option<String>,
     backup_notice:Option<String>,
     hook:Option<HookSession>,
+    _watch:Option<crate::catalog_watch::Watch>,
+    refresh_pending:bool,
     hook_status:Option<String>,
     subscriptions:Vec<Subscription>,
 }
@@ -115,11 +120,24 @@ impl Menu{
                 Err(e)=>(None,Some(e))
             }
         }else{(None,None)};
+        let watch=match crate::catalog_watch::Watch::start(){
+            Ok((watch,events))=>{
+                cx.spawn(async move|this,cx|{
+                    while events.recv().await.is_ok(){
+                        if this.update(cx,|this,cx|{
+                            if this.loading{this.refresh_pending=true;}else{this.refresh(cx);}
+                        }).is_err(){break;}
+                    }
+                }).detach();
+                Some(watch)
+            }
+            Err(_)=>None,
+        };
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),
-            context:None,jump_context:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,backup_notice:None,hook,hook_status,subscriptions:vec![sub]};
+            context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,backup_notice:None,hook,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);
-        if this.settings.integer("SearchBox",1)==0{this.menu_focus.focus(window,cx);}else{this.search.update(cx,|state,cx|state.focus(window,cx));}
+        if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
     }
     fn on_hook(&mut self,event:HookEvent,window:&mut Window,cx:&mut Context<Self>){
@@ -127,13 +145,13 @@ impl Menu{
             HookEvent::Ready=>{self.hook_status=None;if let Some(h)=&self.hook{h.dismiss();}}
             HookEvent::Failed(e)=>{self.hook_status=Some(e);self.hook.take();}
             HookEvent::Warning(e)=>self.hook_status=Some(e),
-            HookEvent::Dismiss=>{self.context=None;self.jump_context=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
+            HookEvent::Dismiss=>{self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
             HookEvent::Toggle(anchor)=>{
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
                     if hooks::toggle_own_window(h.hwnd(),anchor){
-                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.jump_context=None;self.confirmation=None;
+                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);});
-                        if self.settings.integer("SearchBox",1)!=0{self.search.update(cx,|state,cx|state.focus(window,cx));}else{self.menu_focus.focus(window,cx);}
+                        if self.settings.integer("SearchBox",1)==1&&self.settings.boolean("SearchSelect",true){self.search.update(cx,|state,cx|state.focus(window,cx));}else{self.menu_focus.focus(window,cx);}
                         self.scroll.set_offset(point(px(0.),px(0.)));
                         window.activate_window();
                         if !self.loading && self.last_refresh.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){self.refresh(cx);}
@@ -157,6 +175,7 @@ impl Menu{
                 if this.catalog_ticket!=ticket{return;}
                 this.loading=false;
                 match value{Ok(catalog)=>this.catalog=catalog,Err(e)=>this.error=Some(e)}
+                if std::mem::take(&mut this.refresh_pending){this.refresh(cx);}
                 cx.notify();
             });
         }).detach();cx.notify();
@@ -204,7 +223,14 @@ impl Menu{
             }
         }
         if self.settings.boolean("SearchMetroSettings",true)&&shell_port::control_panel_allowed() {
-            for row in ruststart::openshell::catalog::standard_commands() {
+            for entry in &self.catalog.modern_settings {
+                let keyword_search=self.settings.boolean("SearchKeywords",true);
+                if search_match::matches(query.trim(),&entry.description,true)||keyword_search&&search_match::matches(query.trim(),&entry.keywords,true){
+                    output.push(Entry::new(&entry.description,format!("ruststart-setting:{}",entry.filename),Kind::Setting));
+                }
+            }
+            // Fallback routes remain available if this Windows build omits the manifest.
+            if self.catalog.modern_settings.is_empty(){for row in ruststart::openshell::catalog::standard_commands() {
                 let label=commands::command_label(&row.command);
                 if search_match::matches(query.trim(),label,true) {
                     let item=MenuItem{name:row.command.clone(),kind:ItemKind::Command,command:Some(row.command.clone()),standard:Some(row),link:None,label:None,tip:None,icon:None,flags:Vec::new(),children:Vec::new()};
@@ -212,26 +238,34 @@ impl Menu{
                         if target.starts_with("ms-settings:"){output.push(Entry::new(label,target,Kind::Setting));}
                     }
                 }
-            }
+            }}
         }
         output.extend(self.indexed.iter().cloned());
         output
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
         self.folder_ticket=self.folder_ticket.wrapping_add(1);
-        self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.confirmation=None;self.selected=0;cx.notify();
+        self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;self.selected=0;cx.notify();
     }
     fn back(&mut self,cx:&mut Context<Self>){
-        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.confirmation=None;cx.notify();
+        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
     }
     fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
-        match platform::launch_args(target,args,admin){
+        let result=if let Some(id)=target.strip_prefix("ruststart-setting:"){
+            self.catalog.modern_settings.iter().find(|s|s.filename==id).ok_or("找不到系统设置入口".to_owned()).and_then(crate::modern_port::open)
+        }else{platform::launch_args(target,args,admin)};
+        match result{
             Ok(())=>{
-                if self.settings.integer("RecentPrograms",1)==1{
+                if self.settings.integer("RecentPrograms",1)==1&&!target.starts_with("ruststart-setting:"){
                     let appid=self.catalog.search.iter().find(|n|n.target().eq_ignore_ascii_case(target)&&n.item.primary.is_modern).and_then(|n|n.appid.clone());
                     if let Some(id)=appid{self.settings.recent.record_appid(&id);}else{self.settings.recent.record(target);}
                     self.persist();
                 }
+                self.catalog.new_targets.remove(&target.to_lowercase());
+                shell_port::mark_new(&mut self.catalog.programs,&self.catalog.new_targets);
+                shell_port::mark_new(&mut self.catalog.apps,&self.catalog.new_targets);
+                shell_port::mark_new(&mut self.catalog.search,&self.catalog.new_targets);
+                if let Page::Folder(_,rows,_,_)=&mut self.page{shell_port::mark_new(rows,&self.catalog.new_targets);}
                 self.error=None;self.context=None;
                 if let Some(h)=&self.hook{h.dismiss();}
             }
@@ -247,7 +281,7 @@ impl Menu{
             let result=task.await;
             let _=this.update(cx,|this,cx|{
                 if this.folder_ticket!=ticket{return;}
-                match result{Ok(rows)=>this.page=Page::Folder(title,rows,items,items_first),Err(e)=>this.error=Some(e)}
+                match result{Ok(mut rows)=>{shell_port::mark_new(&mut rows,&this.catalog.new_targets);this.page=Page::Folder(title,rows,items,items_first);},Err(e)=>this.error=Some(e)}
                 cx.notify();
             });
         }).detach();
@@ -312,6 +346,23 @@ impl Menu{
             let errors=task.await;
             let _=this.update(cx,|this,cx|{this.error=(!errors.is_empty()).then(||errors.join("；"));this.refresh(cx);});
         }).detach();
+    }
+    fn finish_drop(&mut self,effect:shell_port::DropEffect,cx:&mut Context<Self>){
+        let Some(drop)=self.pending_drop.take()else{return;};
+        let (tx,rx)=async_channel::bounded(1);
+        if let Some(h)=&self.hook{h.dismiss();}
+        match std::thread::Builder::new().name("ruststart-file-drop".into()).spawn(move||{
+            let _=tx.send_blocking(shell_port::drop_files(&drop.paths,&drop.destination,effect));
+        }){
+            Ok(_)=>{cx.spawn(async move|this,cx|{
+                if let Ok(result)=rx.recv().await{let _=this.update(cx,|this,cx|{
+                    match result{Ok(())=>this.refresh(cx),Err(e)=>this.error=Some(e)}
+                    cx.notify();
+                });}
+            }).detach();}
+            Err(e)=>self.error=Some(e.to_string()),
+        }
+        cx.notify();
     }
     fn reorder(&mut self,source:&DragItem,target:u32,cx:&mut Context<Self>){
         if !source.pinned{self.pin_change(source.node.clone(),false,cx);return;}
@@ -385,7 +436,7 @@ impl Menu{
         let search_enabled=self.settings.integer("SearchBox",1)!=0;
         let searching=search_enabled&&!query.trim().is_empty()&&!is_editor;
         if key=="escape" {
-            if self.context.take().is_some()||self.jump_context.take().is_some()||self.confirmation.take().is_some(){}
+            if self.context.take().is_some()||self.jump_context.take().is_some()||self.pending_drop.take().is_some()||self.confirmation.take().is_some(){}
             else if searching{self.search.update(cx,|state,cx|state.set_value("",window,cx));}
             else if !matches!(self.page,Page::Home){self.back(cx);self.menu_focus.focus(window,cx);}
             else if let Some(h)=&self.hook{h.dismiss();}else{cx.quit();}
@@ -394,7 +445,7 @@ impl Menu{
         if key=="f"&&modifiers.control&&!modifiers.alt&&search_enabled&&!is_editor {
             self.search.update(cx,|state,cx|state.focus(window,cx));cx.stop_propagation();return;
         }
-        if is_editor||self.confirmation.is_some()||self.context.is_some()||self.jump_context.is_some(){return;}
+        if is_editor||self.confirmation.is_some()||self.context.is_some()||self.jump_context.is_some()||self.pending_drop.is_some(){return;}
         let rows=self.rows.borrow().clone();
         let current=rows.iter().position(|r|r.focus.is_focused(window));
         if key=="menu"||(key=="f10"&&modifiers.shift){
@@ -455,6 +506,7 @@ impl Menu{
                 .child(div().flex_1().overflow_hidden().text_sm().child(node.name().to_owned()));
             if folder{row=row.child("›");}
         }
+        if node.item.is_new && self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
         if self.settings.boolean("EnableContextMenu",true){
             row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.context=Some((ctx_node.clone(),pinned));cx.notify();}));
         }
@@ -463,6 +515,14 @@ impl Menu{
             if pinned {
                 let hash=node.item.name_hash();
                 row=row.on_drop(cx.listener(move|this,drag:&DragItem,_,cx|this.reorder(drag,hash,cx)));
+            }else if folder&&std::path::Path::new(node.target()).is_dir(){
+                let destination=std::path::PathBuf::from(node.target());let internal=destination.clone();
+                row=row.on_drop(cx.listener(move|this,drag:&ExternalPaths,_,cx|{
+                    this.pending_drop=Some(PendingDrop{paths:drag.paths().to_vec(),destination:destination.clone()});cx.notify();
+                })).on_drop(cx.listener(move|this,drag:&DragItem,_,cx|{
+                    let path=std::path::PathBuf::from(drag.node.target());
+                    if path.is_absolute()&&path.exists(){this.pending_drop=Some(PendingDrop{paths:vec![path],destination:internal.clone()});cx.notify();}
+                }));
             }
         }
         row.into_any_element()
@@ -503,13 +563,41 @@ impl Menu{
                     .child(control(format!("{key}-rust"),"RustStart",classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(1),cx))))
                     .child(control(format!("{key}-native"),"Windows",!classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(2),cx))))));
         }
+        panel=panel.child(div().text_lg().child("系统集成（仅当前用户）"));
+        for (key,label,enabled) in [("autorun","登录时启动",crate::lifecycle::autostart_enabled()),("pin-context","资源管理器右键固定",crate::lifecycle::pin_menu_enabled())]{
+            match enabled{
+                Ok(enabled)=>{panel=panel.child(div().flex().items_center().justify_between().child(label)
+                    .child(control(key,if enabled{"关闭"}else{"开启"},enabled,cx.listener(move|this,_,_,cx|{
+                        let setting=if key=="autorun"{"AutoStart"}else{"DisablePinExt"};
+                        if this.settings.locked(setting)||!this.save_allowed{this.error=Some("设置受策略限制或配置文件不可写".into());cx.notify();return;}
+                        let result=if key=="autorun"{crate::lifecycle::autostart(!enabled)}else{crate::lifecycle::pin_menu(!enabled)};
+                        match result{Ok(())=>{
+                            let value=if key=="autorun"{!enabled}else{enabled};
+                            this.set(setting,SettingValue::Bool(value),cx);
+                        },Err(e)=>{this.error=Some(e);cx.notify();}}
+                    }))));},
+                Err(e)=>{panel=panel.child(div().text_sm().child(format!("{label}：{e}")));},
+            }
+        }
+        panel=panel.child(div().text_lg().child("搜索框"));
+        let mut modes=div().flex().gap_2();
+        for (value,label) in [(0,"隐藏"),(1,"普通"),(2,"Tab 激活")]{
+            modes=modes.child(control(format!("searchbox-{value}"),label,self.settings.integer("SearchBox",1)==value,cx.listener(move|this,_,_,cx|this.set("SearchBox",SettingValue::Int(value),cx))));
+        }
+        panel=panel.child(modes);
         panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
-        for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
+        for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
             let enabled=self.settings.boolean(key,true);
-            panel=panel.child(div().w_full().flex().items_center().justify_between().child(label)
-                .child(control(format!("setting-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
+            let available=self.settings.enabled(key);
+            let mut row=div().w_full().flex().items_center().justify_between().child(label);
+            if available{
+                row=row.child(control(format!("setting-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx))));
+            }else{
+                row=row.child(div().text_sm().text_color(rgb(0xa7b7c0)).child(if self.settings.locked(key){"策略锁定"}else{"依赖项未开启"}));
+            }
+            panel=panel.child(row);
         }
         panel=panel.child(div().text_lg().child("最近使用")).child(div().flex().gap_2()
             .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
@@ -742,6 +830,15 @@ impl Render for Menu {
                 }
             }
             shell=shell.child(actions.child(control("jump-context-close","关闭",false,cx.listener(|this,_,_,cx|{this.jump_context=None;cx.notify();}))));
+        }
+        if let Some(drop)=&self.pending_drop{
+            let mut row=div().flex().gap_2();
+            for (effect,label) in [(shell_port::DropEffect::Copy,"复制"),(shell_port::DropEffect::Move,"移动"),(shell_port::DropEffect::Link,"创建快捷方式")]{
+                row=row.child(control(format!("drop-{effect:?}"),label,false,cx.listener(move|this,_,_,cx|this.finish_drop(effect,cx))));
+            }
+            shell=shell.child(div().rounded_md().p_3().bg(rgba(0x253d47ee)).flex().flex_col().gap_2()
+                .child(format!("{} 个项目 → {}",drop.paths.len(),drop.destination.display()))
+                .child(row.child(control("drop-cancel","取消",false,cx.listener(|this,_,_,cx|{this.pending_drop=None;cx.notify();})))));
         }
         if let Some(power)=self.confirmation{
             shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()

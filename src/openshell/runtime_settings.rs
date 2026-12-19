@@ -8,6 +8,9 @@ use std::{collections::BTreeMap,fs,io,path::PathBuf};
 #[serde(untagged)]
 pub enum SettingValue { Bool(bool), Int(i64), Text(String) }
 
+#[derive(Clone, Debug)]
+pub enum PolicyValue { LockedDefault, LockedValue(SettingValue), Default(SettingValue) }
+
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct RuntimeSettings {
@@ -15,6 +18,8 @@ pub struct RuntimeSettings {
     pub recent: RecentHistory,
     /// Original hash-based order lists, keyed by folder identity.
     pub order: BTreeMap<String,Vec<u32>>,
+    /// Live, read-only Open-Shell policy constraints are never saved to user JSON.
+    #[serde(skip)] pub policy: BTreeMap<String,PolicyValue>,
 }
 
 fn declaration(name: &str) -> Option<&'static SettingDeclaration> {
@@ -47,7 +52,14 @@ impl RuntimeSettings {
     pub fn value(&self,name:&str)->Option<SettingValue> {
         let s=declaration(name)?;
         if !s.taskbar_visual() {
-            if let Some(value)=self.overrides.get(&s.name) {return Some(value.clone());}
+            match self.policy.get(&s.name){
+                Some(PolicyValue::LockedValue(v))=>return Some(v.clone()),
+                Some(PolicyValue::LockedDefault)=>{},
+                policy=>{
+                    if let Some(value)=self.overrides.get(&s.name){return Some(value.clone());}
+                    if let Some(PolicyValue::Default(v))=policy{return Some(v.clone());}
+                }
+            }
         }
         // Open-Shell's UpdateDefaults applies layout-specific values.
         match s.name.as_str() {
@@ -55,6 +67,8 @@ impl RuntimeSettings {
             "RecentPrograms"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1 {1}else{2})),
             "MaxRecentPrograms"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1 {5}else{10})),
             "RecentProgsTop"=>Some(SettingValue::Bool(self.style()==MenuStyle::Classic1)),
+            "SearchBox"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1{2}else{1})),
+            "RecentProgKeys"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1{2}else{3})),
             "GlassOpacity"=>Some(SettingValue::Int(50)),
             "MenuItems1"=>Some(SettingValue::Text(custom_menu::default_menu(MenuStyle::Classic1,true).into())),
             "MenuItems2"=>Some(SettingValue::Text(custom_menu::default_menu(MenuStyle::Classic2,true).into())),
@@ -68,6 +82,7 @@ impl RuntimeSettings {
     pub fn set(&mut self,name:&str,value:SettingValue)->Result<(),String> {
         let s=declaration(name).ok_or_else(||format!("Unknown setting {name}"))?;
         if s.taskbar_visual() {return Err("任务栏及开始按钮外观设置不应用".into());}
+        if self.locked(&s.name){return Err("此设置由 Windows 组策略锁定".into());}
         let correct=match s.kind.as_str() {
             "BOOL"=>matches!(value,SettingValue::Bool(_)),
             "INT"|"COLOR"|"HOTKEY"|"HOTKEY_ANY"=>matches!(value,SettingValue::Int(_)),
@@ -76,10 +91,38 @@ impl RuntimeSettings {
         if !correct {return Err(format!("设置 {} 类型不匹配",s.name));}
         self.overrides.insert(s.name.clone(),value); Ok(())
     }
-    pub fn reset(&mut self,name:&str) {if let Some(s)=declaration(name){self.overrides.remove(&s.name);}}
+    pub fn reset(&mut self,name:&str) {if let Some(s)=declaration(name){if !self.locked(&s.name){self.overrides.remove(&s.name);}}}
+    pub fn locked(&self,name:&str)->bool{declaration(name).is_some_and(|s|matches!(self.policy.get(&s.name),Some(PolicyValue::LockedDefault|PolicyValue::LockedValue(_))))}
+    pub fn enabled(&self,name:&str)->bool{self.enabled_depth(name,0)}
+    fn enabled_depth(&self,name:&str,depth:usize)->bool{
+        if depth>=32||self.locked(name){return false;}
+        let Some(s)=declaration(name)else{return true;};
+        let params=fields(&s.declaration);
+        let Some(depend)=params.get(4).and_then(|s|s.strip_prefix("L\"")).and_then(|s|s.strip_suffix('"'))else{return true;};
+        let recursive=depend.starts_with('#');
+        let expr=depend.trim_start_matches('#');
+        let (master,op,val)=['=','~','<','>'].into_iter().find_map(|op|expr.split_once(op).map(|(n,v)|(n,op,v.parse::<i64>().unwrap_or(0)))).unwrap_or((expr,'~',0));
+        let Some(parent)=declaration(master)else{return true;};
+        let flags=&parent.declaration;
+        let classic_both=flags.contains("FLAG_MENU_CLASSIC_BOTH");
+        let visible=if classic_both{self.style()!=MenuStyle::Win7}else if flags.contains("FLAG_MENU_CLASSIC1"){self.style()==MenuStyle::Classic1}else if flags.contains("FLAG_MENU_CLASSIC2"){self.style()==MenuStyle::Classic2}else if flags.contains("FLAG_MENU_WIN7"){self.style()==MenuStyle::Win7}else{true};
+        if !visible{return true;}
+        if recursive&&!self.enabled_depth(master,depth+1){return false;}
+        let number=match self.value(master){
+            Some(SettingValue::Bool(v))=>i64::from(v),Some(SettingValue::Int(v))=>v,
+            Some(SettingValue::Text(v))=>return op!='~'||!v.is_empty(),None=>return true,
+        };
+        match op{'='=>number==val,'~'=>number!=val,'<'=>number<val,'>'=>number>val,_=>true}
+    }
     pub fn style(&self)->MenuStyle {
         // Avoid recursive style-dependent defaults.
-        match self.overrides.get("MenuStyle") {
+        let value=match self.policy.get("MenuStyle"){
+            Some(PolicyValue::LockedValue(v))=>Some(v),
+            Some(PolicyValue::LockedDefault)=>None,
+            Some(PolicyValue::Default(v))=>self.overrides.get("MenuStyle").or(Some(v)),
+            None=>self.overrides.get("MenuStyle"),
+        };
+        match value {
             Some(SettingValue::Int(0))=>MenuStyle::Classic1,Some(SettingValue::Int(1))=>MenuStyle::Classic2,_=>MenuStyle::Win7,
         }
     }
@@ -132,11 +175,18 @@ impl RuntimeSettings {
 
 pub fn settings_path()->io::Result<PathBuf> {Ok(crate::config_dir()?.join("open-shell-settings.json"))}
 pub fn load()->io::Result<RuntimeSettings> {
-    match fs::read(settings_path()?) {
-        Ok(bytes)=>serde_json::from_slice(&bytes).map_err(io::Error::other),
-        Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(RuntimeSettings::default()),
-        Err(e)=>Err(e),
+    let settings:RuntimeSettings=match fs::read(settings_path()?) {
+        Ok(bytes)=>serde_json::from_slice(&bytes).map_err(io::Error::other)?,
+        Err(e) if e.kind()==io::ErrorKind::NotFound=>RuntimeSettings::default(),
+        Err(e)=>return Err(e),
+    };
+    #[cfg(windows)]{
+        let mut settings=settings;
+        settings.policy=super::registry_policy::read();
+        return Ok(settings);
     }
+    #[cfg(not(windows))]
+    Ok(settings)
 }
 pub fn save(settings:&RuntimeSettings)->io::Result<()> {
     let file=settings_path()?; if let Some(parent)=file.parent(){fs::create_dir_all(parent)?;}
@@ -148,6 +198,21 @@ pub fn save(settings:&RuntimeSettings)->io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn dependency_and_policy_resolution(){
+        let mut s=RuntimeSettings::default();
+        assert_eq!(s.integer("SearchBox",0),1);
+        s.set("SearchBox",SettingValue::Int(0)).unwrap();
+        assert!(!s.enabled("SearchFiles"));
+        assert!(!s.enabled("SearchContents"));
+        s.policy.insert("SearchBox".into(),PolicyValue::LockedValue(SettingValue::Int(1)));
+        assert_eq!(s.integer("SearchBox",0),1);
+        assert!(s.set("SearchBox",SettingValue::Int(0)).is_err());
+        s.policy.insert("SearchFiles".into(),PolicyValue::Default(SettingValue::Bool(false)));
+        assert!(!s.enabled("SearchContents"));
+        s.policy.insert("SearchFiles".into(),PolicyValue::LockedDefault);
+        assert!(s.boolean("SearchFiles",false));
+        assert!(!s.enabled("SearchFiles"));
+    }
     #[test] fn schema_defaults_and_layout_settings() {
         let mut s=RuntimeSettings::default();
         assert_eq!(s.style(),MenuStyle::Win7);

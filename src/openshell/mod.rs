@@ -13,3 +13,8 @@ pub mod user_assist;
 pub mod settings_backup;
 
 pub mod navigation;
+pub mod new_programs;
+pub mod modern_settings;
+
+#[cfg(windows)]
+mod registry_policy;

@@ -118,6 +118,8 @@ impl Node{
 pub struct Catalog{
     pub pinned:Vec<Node>,pub programs:Vec<Node>,pub apps:Vec<Node>,pub search:Vec<Node>,pub settings:Vec<Node>,pub frequent:Vec<Node>,
     pub warnings:Vec<String>,
+    pub new_targets:HashSet<String>,
+    pub modern_settings:Vec<ruststart::openshell::modern_settings::ModernSetting>,
 }
 fn appid(item:&IShellItem)->Option<String>{
     let item:IShellItem2=item.cast().ok()?;
@@ -203,6 +205,12 @@ fn pin_folders()->Result<PinFolders,String>{
     Ok(PinFolders{user_start_menu:folder_path(&FOLDERID_StartMenu)?,common_start_menu:folder_path(&FOLDERID_CommonStartMenu).ok(),
         dedicated:config_dir().map_err(|e|e.to_string())?.join("Pinned")})
 }
+pub fn watch_roots()->Result<Vec<PathBuf>,String>{
+    let _apartment=Apartment::new()?;
+    let pins=pin_folders()?;
+    fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;
+    Ok(std::iter::once(pins.user_start_menu).chain(pins.common_start_menu).chain([pins.dedicated]).collect())
+}
 fn roots_to_strings(r:ruststart::openshell::menu_history::MenuRoots)->Vec<String>{
     std::iter::once(r.primary).chain(r.secondary).map(|p|p.to_string_lossy().into_owned()).collect()
 }
@@ -224,6 +232,9 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
             Ok(v)=>catalog.settings=v,Err(e)=>catalog.warnings.push(e),
         }
     }
+    if settings.boolean("SearchMetroSettings",true)&&control_panel_allowed(){
+        match crate::modern_port::discover(){Ok(rows)=>catalog.modern_settings=rows,Err(e)=>catalog.warnings.push(format!("现代设置清单读取失败：{e}"))}
+    }
     // Shell identities, not a hardcoded twelve-app sample.
     catalog.search=catalog.apps.clone();
     let mut seen:HashSet<String>=catalog.search.iter().map(|n|n.target().to_lowercase()).collect();
@@ -236,6 +247,8 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
             }
         }else if seen.insert(n.target().to_lowercase()){catalog.search.push(n);}
     }
+    catalog.new_targets=new_targets(&catalog,&settings);
+    mark_new(&mut catalog.programs,&catalog.new_targets);mark_new(&mut catalog.apps,&catalog.new_targets);mark_new(&mut catalog.search,&catalog.new_targets);
     if settings.integer("RecentPrograms",1)==2 {
         match frequent(&catalog,&settings){
             Ok(items)=>catalog.frequent=items,
@@ -259,6 +272,7 @@ pub fn pin_path(path:&Path,settings:&RuntimeSettings)->Result<(),String>{
 pub fn pin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
     let _apartment=Apartment::new()?;
     let root=pin_root(settings)?;fs::create_dir_all(&root).map_err(|e|e.to_string())?;
+    if Path::new(n.target()).parent()==Some(root.as_path()){return Ok(());}
     let mut name:String=n.name().chars().map(|c|if c.is_control()||"<>:\"/\\|?*".contains(c){'_'}else{c}).take(80).collect();
     name=name.trim_matches([' ','.']).to_owned();if name.is_empty(){name="Application".into();}
     let hash=programs_tree::fnv_wide(n.target(),programs_tree::FNV_HASH0);
@@ -291,6 +305,56 @@ pub fn unpin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
         return Err("只能取消固定目录中的快捷方式；不会删除应用本体或公共目录".into());
     }
     fs::remove_file(target).map_err(|e|e.to_string())
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum DropEffect{Copy,Move,Link}
+/// Drop onto user-selected real folders. Shell's normal conflict and error
+/// dialogs are retained; the selected mode is never inferred from a stale
+/// keyboard modifier. This does not modify taskbar or Explorer preferences.
+pub fn drop_files(paths:&[PathBuf],destination:&Path,effect:DropEffect)->Result<(),String>{
+    use windows::Win32::System::Com::COINIT_APARTMENTTHREADED;
+    let hr=unsafe{CoInitializeEx(None,COINIT_APARTMENTTHREADED)};
+    result(hr.ok())?;let _apartment=Apartment(true);
+    if paths.is_empty(){return Ok(());}
+    let root=destination.canonicalize().map_err(|e|e.to_string())?;
+    if !root.is_dir(){return Err("拖放目标不是文件夹".into());}
+    let mut sources=Vec::new();
+    for path in paths{
+        if !path.is_absolute()||!path.exists(){return Err(format!("文件路径不可用：{}",path.display()));}
+        let real=path.canonicalize().map_err(|e|e.to_string())?;
+        if effect!=DropEffect::Link&&(root==real||root.starts_with(&real)){return Err("不能复制或移动文件夹到自身内部".into());}
+        if !sources.contains(&path){sources.push(path);}
+    }
+    if effect==DropEffect::Link{
+        for path in sources{
+            let name=path.file_stem().and_then(|s|s.to_str()).ok_or("无法确定快捷方式名称")?;
+            let mut index=1;
+            let dest=loop{
+                let n=if index==1{format!("{name}.lnk")}else{format!("{name} ({index}).lnk")};
+                let dest=destination.join(n);
+                if !dest.exists(){break dest;}
+                index+=1;if index>1000{return Err("已有过多同名快捷方式".into());}
+            };
+            // Preserve metadata when the dropped item is already a Shell Link.
+            if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){
+                use std::io;
+                let mut input=fs::File::open(path).map_err(|e|e.to_string())?;
+                let mut output=fs::OpenOptions::new().create_new(true).write(true).open(&dest).map_err(|e|e.to_string())?;
+                io::copy(&mut input,&mut output).map_err(|e|e.to_string())?;
+            }else{create_shortcut(&path.to_string_lossy(),&dest)?;}
+        }
+        return Ok(());
+    }
+    let destination=parse(&destination.to_string_lossy())?;
+    let operation:IFileOperation=result(unsafe{CoCreateInstance(&FileOperation,None,CLSCTX_INPROC_SERVER)})?;
+    result(unsafe{operation.SetOperationFlags(FOF_ALLOWUNDO)})?;
+    for source in sources{
+        let item=parse(&source.to_string_lossy())?;
+        if effect==DropEffect::Copy{result(unsafe{operation.CopyItem(&item,&destination,PCWSTR::null(),None)})?;}
+        else{result(unsafe{operation.MoveItem(&item,&destination,PCWSTR::null(),None)})?;}
+    }
+    result(unsafe{operation.PerformOperations()})?;
+    if result(unsafe{operation.GetAnyOperationsAborted()})?.as_bool(){Err("文件操作已取消或未全部完成".into())}else{Ok(())}
 }
 pub fn open_location(target:&str)->Result<(),String>{
     let path=Path::new(target);
@@ -366,9 +430,9 @@ pub fn indexed_search(query:String,contents:bool,cancel:std::sync::Arc<std::sync
     Ok(out)
 }
 
-fn user_assist_records(key:&str)->Result<HashMap<String,ruststart::openshell::user_assist::Usage>,String>{
+fn raw_user_assist_records(key:&str)->Result<HashMap<String,[u8;72]>,String>{
     use windows::Win32::{Foundation::{ERROR_SUCCESS,ERROR_MORE_DATA,ERROR_NO_MORE_ITEMS},System::Registry::*};
-    use ruststart::openshell::user_assist::{rot13,usage};
+    use ruststart::openshell::user_assist::rot13;
     struct Key(HKEY);
     impl Drop for Key{fn drop(&mut self){let _=unsafe{RegCloseKey(self.0)};}}
     let mut handle=HKEY::default();
@@ -383,11 +447,13 @@ fn user_assist_records(key:&str)->Result<HashMap<String,ruststart::openshell::us
         if status==ERROR_MORE_DATA{continue;}
         if status!=ERROR_SUCCESS{return Err(format!("UserAssist enumeration error {}",status.0));}
         if typ!=REG_BINARY.0||len!=72||n==0||n as usize>name.len(){continue;}
-        let Some(value)=usage(&data)else{continue;};
         let identity=rot13(&String::from_utf16_lossy(&name[..n as usize]));
-        records.insert(identity,value);
+        records.insert(identity,data);
     }
     Ok(records)
+}
+fn user_assist_records(key:&str)->Result<HashMap<String,ruststart::openshell::user_assist::Usage>,String>{
+    Ok(raw_user_assist_records(key)?.into_iter().filter_map(|(id,data)|ruststart::openshell::user_assist::usage(&data).map(|usage|(id,usage))).collect())
 }
 fn expand_user_assist_path(identity:&str)->String {
     if let Some((guid,suffix))=identity.split_once('}'){
@@ -401,6 +467,83 @@ fn expand_user_assist_path(identity:&str)->String {
         }
     }
     identity.to_owned()
+}
+fn file_times(path:&Path)->Option<(u64,u64)>{
+    use std::os::windows::{fs::OpenOptionsExt,io::AsRawHandle};
+    use windows::Win32::{Storage::FileSystem::*,Foundation::HANDLE};
+    let file=fs::OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0).share_mode(7).open(path).ok()?;
+    let mut info=FILE_BASIC_INFO::default();
+    unsafe{GetFileInformationByHandleEx(HANDLE(file.as_raw_handle()),FileBasicInfo,(&mut info as *mut FILE_BASIC_INFO).cast(),std::mem::size_of::<FILE_BASIC_INFO>()as u32)}.ok()?;
+    Some((u64::try_from(info.CreationTime).ok()?,u64::try_from(info.ChangeTime).ok()?))
+}
+fn shortcut_target(path:&Path)->Option<PathBuf>{
+    let link:IShellLinkW=unsafe{CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER)}.ok()?;
+    let persist:IPersistFile=link.cast().ok()?;
+    let path=wide(&path.to_string_lossy());
+    unsafe{persist.Load(PCWSTR(path.as_ptr()),windows::Win32::System::Com::STGM_READ)}.ok()?;
+    let pidl=unsafe{link.GetIDList()}.ok()?;
+    let item:windows::core::Result<IShellItem>=unsafe{SHCreateItemFromIDList(pidl)};
+    unsafe{CoTaskMemFree(Some(pidl.cast()))};
+    display(&item.ok()?,SIGDN_FILESYSPATH).map(PathBuf::from)
+}
+fn install_time()->Option<u64>{
+    use windows::Win32::System::Registry::*;
+    let mut value=0u32;let mut size=4u32;
+    unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,w!("SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion"),w!("InstallDate"),RRF_RT_REG_DWORD,None,Some((&mut value as *mut u32).cast()),Some(&mut size))}.ok().ok()?;
+    if size!=4||value==0{return None;}
+    Some(u64::from(value)*10_000_000+ruststart::openshell::new_programs::UNIX_EPOCH)
+}
+fn new_targets(catalog:&Catalog,settings:&RuntimeSettings)->HashSet<String>{
+    use ruststart::openshell::new_programs::{self,Candidate};
+    if !settings.boolean("HighlightNew",true){return HashSet::new();}
+    let Some(installed)=install_time()else{return HashSet::new();};
+    let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|t|u64::try_from(t.as_nanos()/100).ok()).unwrap_or(0)+new_programs::UNIX_EPOCH;
+    let base=r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist";
+    let Ok(apps)=raw_user_assist_records(&format!("{base}\\{{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}}\\Count"))else{return HashSet::new();};
+    let Ok(links)=raw_user_assist_records(&format!("{base}\\{{F4E57C4B-2036-45F0-A9AB-443BCFE33D9F}}\\Count"))else{return HashSet::new();};
+    let apps:HashMap<_,_>=apps.into_iter().map(|(id,v)|(id.to_lowercase(),v)).collect();
+    let links:HashMap<_,_>=links.into_iter().map(|(id,v)|(expand_user_assist_path(&id).to_lowercase(),v)).collect();
+    let mut keys=HashSet::new();
+    let age=settings.integer("OldProgramsAge",48);
+    let mut date=PROPERTYKEY::default();
+    let has_date=unsafe{PSGetPropertyKeyFromName(w!("System.DateCreated"),&mut date)}.is_ok();
+    let mut exclude=PROPERTYKEY::default();
+    let has_exclude=unsafe{PSGetPropertyKeyFromName(w!("System.AppUserModel.ExcludeFromShowInNewInstall"),&mut exclude)}.is_ok();
+    for n in &catalog.search {
+        if n.folder()||n.item.primary.is_desktop_app{continue;}
+        let target=n.target().to_lowercase();let path=Path::new(n.target());
+        let packaged=n.item.primary.is_modern;
+        let (created,changed,executable)=if packaged{
+            if !has_date||!settings.boolean("HighlightNewApps",true){continue;}
+            let Some(time)=parse(n.target()).ok().and_then(|i|i.cast::<IShellItem2>().ok()).and_then(|i|unsafe{i.GetFileTime(&date)}.ok())else{continue;};
+            ((u64::from(time.dwHighDateTime)<<32)|u64::from(time.dwLowDateTime),None,None)
+        }else{
+            if !path.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){continue;}
+            let Some((created,_))=file_times(path)else{continue;};
+            if now.checked_sub(created).is_none_or(|v|v/new_programs::HOUR>age.clamp(0,48)as u64){continue;}
+            let Some(exe)=shortcut_target(path)else{continue;};
+            if !exe.extension().is_some_and(|e|e.eq_ignore_ascii_case("exe")){continue;}
+            let Some((_,changed))=file_times(&exe)else{continue;};
+            (created,Some(changed),Some(exe))
+        };
+        let excluded=has_exclude&&parse(n.target()).ok().and_then(|i|i.cast::<IShellItem2>().ok()).and_then(|i|unsafe{i.GetBool(&exclude)}.ok()).is_some_and(|v|v.as_bool());
+        let used=links.get(&target).is_some_and(|record|new_programs::used(record,created,packaged))
+            ||n.appid.as_ref().and_then(|id|apps.get(&id.to_lowercase())).is_some_and(|record|new_programs::used(record,created,packaged))
+            ||executable.as_ref().and_then(|path|apps.get(&path.to_string_lossy().to_lowercase())).is_some_and(|record|new_programs::used(record,created,packaged));
+        let candidate=Candidate{name:n.name(),created,target_changed:changed,packaged,excluded,used_since_creation:used};
+        if new_programs::eligible(candidate,now,installed,age,settings.boolean("HighlightNewApps",true)){keys.insert(target);}
+    }
+    keys
+}
+pub fn mark_new(nodes:&mut[Node],keys:&HashSet<String>){
+    for node in nodes{
+        let matched=node.roots().iter().any(|path|{
+            let path=path.to_lowercase();
+            keys.contains(&path)||node.folder()&&keys.iter().any(|key|key.starts_with(&format!("{}\\",path.trim_end_matches('\\'))))
+        });
+        node.item.is_new=matched;
+        node.item.primary.is_new=matched;
+    }
 }
 fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String>{
     use ruststart::openshell::user_assist::{order,ignored_link,Usage};
@@ -562,6 +705,19 @@ mod tests {
         let target=display(&folder,SIGDN_DESKTOPABSOLUTEPARSING).unwrap();
         assert!(!target.trim().is_empty());
         assert!(parse(&target).is_ok());
+    }
+    #[test]
+    fn dropped_file_copy_and_link_keep_the_source(){
+        let dir=std::env::temp_dir().join(format!("RustStart-drop-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _temp=Temp(dir.clone());
+        let source=dir.join("示例.txt");fs::write(&source,b"copy test").unwrap();
+        let dest=dir.join("destination");fs::create_dir(&dest).unwrap();
+        drop_files(&[source.clone()],&dest,DropEffect::Copy).unwrap();
+        assert_eq!(fs::read(dest.join("示例.txt")).unwrap(),b"copy test");
+        drop_files(&[source.clone()],&dest,DropEffect::Link).unwrap();
+        assert!(source.is_file()&&dest.join("示例.lnk").is_file());
     }
     #[test]
     fn real_shell_shortcut_round_trip_in_isolated_temporary_directory(){

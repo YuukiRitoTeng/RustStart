@@ -11,3 +11,5 @@ pub mod search_match;
 
 pub mod user_assist;
 pub mod settings_backup;
+
+pub mod navigation;

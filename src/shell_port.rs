@@ -159,6 +159,17 @@ fn enumerate(item:&IShellItem,in_programs:bool,modern:bool)->Result<Vec<RawNode>
     }
     Ok(rows)
 }
+pub fn compare_names(a:&str,b:&str,numeric:bool)->std::cmp::Ordering{
+    if numeric{
+        let a=wide(a);let b=wide(b);
+        unsafe{StrCmpLogicalW(PCWSTR(a.as_ptr()),PCWSTR(b.as_ptr()))}.cmp(&0)
+    }else{
+        // Windows ordinal case-insensitive comparison; retain Unicode names.
+        let a=wide(a);let b=wide(b);
+        let result=unsafe{windows::Win32::Globalization::CompareStringOrdinal(&a[..a.len()-1],&b[..b.len()-1],true)};
+        result.0.cmp(&2)
+    }
+}
 fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,order_key:&str)->Result<Vec<Node>,String>{
     let mut data=HashMap::new();
     let mut sources=Vec::new();
@@ -177,8 +188,8 @@ fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,o
     for more in iter {merged.extend(programs_tree::merge_programs(more,[],false,false));}
     let order=settings.order.get(order_key).map(|h|SavedOrder::from_hashes(h.clone())).unwrap_or_default();
     programs_tree::sort_programs(&mut merged,&order,settings.boolean("FoldersFirst",false),|a,b|{
-        let a=wide(a);let b=wide(b);
-        unsafe{StrCmpLogicalW(PCWSTR(a.as_ptr()),PCWSTR(b.as_ptr()))}.cmp(&0)
+        let cmp=compare_names(a,b,settings.boolean("NumericSort",true));
+        if order_key=="pinned"&&settings.boolean("MainSortZA",false){cmp.reverse()}else{cmp}
     });
     Ok(merged.into_iter().map(|item|{let(icon,appid)=data.remove(&item.primary.target).unwrap_or_default();Node{item,icon,appid}}).collect())
 }
@@ -236,6 +247,14 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
 fn pin_root(settings:&RuntimeSettings)->Result<PathBuf,String>{
     let roots=pin_folders()?;
     Ok(if settings.pinned_mode()==PinnedMode::DedicatedFolder{roots.dedicated}else{roots.user_start_menu})
+}
+pub fn pin_path(path:&Path,settings:&RuntimeSettings)->Result<(),String>{
+    if !path.is_absolute()||(!path.is_file()&&!path.is_dir()){return Err("仅支持存在的本地文件或文件夹".into());}
+    let _apartment=Apartment::new()?;
+    let item=parse(&path.to_string_lossy())?;
+    let (program,icon,appid)=node(&item,false,false).ok_or("无法解析 Shell 项目")?;
+    let item=programs_tree::merge_programs([program],[],false,false).pop().ok_or("项目不能固定")?;
+    pin(&Node{item,icon,appid},settings)
 }
 pub fn pin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
     let _apartment=Apartment::new()?;

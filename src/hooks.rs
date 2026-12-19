@@ -136,10 +136,8 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let vk = event.vkCode;
                     state.key.key_down(vk,event.time, matches!(vk,LWIN|RWIN) && (modifier_down() || extra_win_down(vk)));
-                    // Esc dismisses only our own foreground popup; it is never swallowed.
-                    if vk == VK_ESCAPE.0 as u32 && unsafe { GetForegroundWindow() } == menu_hwnd(&state.shared) {
-                        let _ = state.events.try_send(HookEvent::Dismiss);
-                    }
+                    // Esc belongs to GPUI, so it can close a context menu or
+                    // submenu first. Every physical key transition is forwarded.
                     false
                 }
                 WM_KEYUP | WM_SYSKEYUP => {

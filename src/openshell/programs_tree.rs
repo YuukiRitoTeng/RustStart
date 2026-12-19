@@ -126,8 +126,41 @@ pub fn sort_programs(
     });
 }
 
+/// The actual visible tree rows after expanding branches, without eagerly
+/// walking closed folders. A path cycle (including linked folders) terminates
+/// at the repeated ancestor; no unbounded UI recursion.
+pub fn flatten_visible<'a,T>(
+    roots:&'a[T],
+    identity:impl Fn(&T)->String,
+    children:impl Fn(&T)->Option<&'a[T]>,
+)->Vec<(&'a T,usize)>{
+    fn walk<'a,T>(nodes:&'a[T],depth:usize,identity:&impl Fn(&T)->String,children:&impl Fn(&T)->Option<&'a[T]>,parents:&mut std::collections::HashSet<String>,out:&mut Vec<(&'a T,usize)>){
+        if depth>=16{return;}
+        for node in nodes{
+            out.push((node,depth));
+            if let Some(children_nodes)=children(node){
+                let id=identity(node);
+                if parents.insert(id.clone()){
+                    walk(children_nodes,depth+1,identity,children,parents,out);
+                    parents.remove(&id);
+                }
+            }
+        }
+    }
+    let mut out=Vec::new();
+    walk(roots,0,&identity,&children,&mut std::collections::HashSet::new(),&mut out);
+    out
+}
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn visible_tree_keeps_closed_folders_and_terminates_cycles(){
+        use std::collections::HashMap;
+        let roots=["A","B"];
+        let children=HashMap::from([("A",vec!["a1","A"]),("a1",vec!["leaf"])]);
+        let rows=super::flatten_visible(&roots,|s|s.to_string(),|s|children.get(s).map(Vec::as_slice));
+        assert_eq!(rows.into_iter().map(|(s,d)|(*s,d)).collect::<Vec<_>>(),[("A",0),("a1",1),("leaf",2),("A",1),("B",0)]);
+    }
     use super::*;
     fn program(target:&str,name:&str,folder:bool)->ShellProgram {
         ShellProgram { target:target.into(),display_name:name.into(),relative_parsing_name:name.into(),is_folder:folder,

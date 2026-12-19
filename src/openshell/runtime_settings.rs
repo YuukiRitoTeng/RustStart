@@ -16,6 +16,9 @@ pub enum PolicyValue { LockedDefault, LockedValue(SettingValue), Default(Setting
 pub struct RuntimeSettings {
     pub overrides: BTreeMap<String,SettingValue>,
     pub recent: RecentHistory,
+    /// Local MFU suppression timestamps; never delete Windows UserAssist data.
+    pub frequent_cleared_at:u64,
+    pub frequent_hidden:BTreeMap<String,u64>,
     /// Original hash-based order lists, keyed by folder identity.
     pub order: BTreeMap<String,Vec<u32>>,
     /// Live, read-only Open-Shell policy constraints are never saved to user JSON.
@@ -92,6 +95,9 @@ impl RuntimeSettings {
         self.overrides.insert(s.name.clone(),value); Ok(())
     }
     pub fn reset(&mut self,name:&str) {if let Some(s)=declaration(name){if !self.locked(&s.name){self.overrides.remove(&s.name);}}}
+    pub fn frequent_visible(&self,identity:&str,last_used:u64)->bool{
+        last_used>self.frequent_cleared_at&&self.frequent_hidden.get(identity).is_none_or(|t|last_used>*t)
+    }
     pub fn locked(&self,name:&str)->bool{declaration(name).is_some_and(|s|matches!(self.policy.get(&s.name),Some(PolicyValue::LockedDefault|PolicyValue::LockedValue(_))))}
     pub fn enabled(&self,name:&str)->bool{self.enabled_depth(name,0)}
     fn enabled_depth(&self,name:&str,depth:usize)->bool{
@@ -198,6 +204,15 @@ pub fn save(settings:&RuntimeSettings)->io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn local_mfu_removal_allows_future_use(){
+        let mut s=RuntimeSettings::default();
+        s.frequent_hidden.insert("APP:x".into(),100);
+        assert!(!s.frequent_visible("APP:x",100));
+        assert!(s.frequent_visible("APP:x",101));
+        s.frequent_cleared_at=200;
+        assert!(!s.frequent_visible("APP:y",199));
+        assert!(s.frequent_visible("APP:y",201));
+    }
     #[test] fn dependency_and_policy_resolution(){
         let mut s=RuntimeSettings::default();
         assert_eq!(s.integer("SearchBox",0),1);

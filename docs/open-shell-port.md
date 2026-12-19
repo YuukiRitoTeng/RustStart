@@ -27,8 +27,8 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
 | StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；原始弹出子菜单和完整控制标志待完成；已有原始菜单文本编辑器 |
 | StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；兼容源项目 StartMenu XML 单选值、多行数据和导入/导出（隔离任务栏），原项目 SHRestricted 系统限制已接入；源项目 HKLM/HKCU 只读组策略（锁定值/默认/改变默认）及依赖表达式已接入；其余选项行为、旧版本迁移待完成；新增经典菜单显示/展开配置 |
-| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新增数字排序、主菜单倒序/初次排序保留顺序、文件夹快捷方式展开及新应用识别；完整树交互与其余排序选项待完成 |
-| StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；MFU 完整过滤、全部生命周期、策略及原行为待补齐；方向、首尾、右键入口、Escape 分级及 GPUI 焦点已接入，仍需桌面验证 |
+| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新增数字排序、主菜单倒序/初次排序保留顺序、文件夹快捷方式展开及新应用识别；Win7 样式内嵌树、按需展开／折叠、打包应用入口及键盘父子导航已接入；多窗级联、悬停展开与其余排序选项待完成 |
+| StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；本地删除／清空常用记录（不写系统 UserAssist）、数字访问键、最近项目排序；MFU 完整过滤、名称加速键、全部生命周期、策略及原行为待补齐；方向、首尾、Enter 激活、右键入口、Escape 分级及 GPUI 焦点已接入，仍需桌面验证 |
 | StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；原生目录变更通知与去抖、快捷方式与目标时间/安装时间/UserAssist 新安装识别；打包应用日期受 Shell 属性可用性限制，新应用气泡和完整身份匹配待完成 |
 | StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、PATH 中的程序、控制面板枚举、现代设置 XML 清单和本地化、Windows Search 结构化条件/搜索文件夹和取消机制已接入（当前用户范围）；内联结果需实测，原始全索引 SQL、真实现代设置页面激活及名称/关键词准确性需验收 |
 | StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 移植原项目 Automatic/DestinationList 私有 IID/ABI、固定/最近/常用、自定义、任务、去重、移除、固定及 Shell 原始执行；不支持私有接口时回退公共接口。必须在 Windows 11 逐项实测，不宣称已兼容 |

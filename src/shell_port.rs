@@ -304,7 +304,7 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     }
     catalog.new_targets=new_targets(&catalog,&settings);
     mark_new(&mut catalog.programs,&catalog.new_targets);mark_new(&mut catalog.apps,&catalog.new_targets);mark_new(&mut catalog.search,&catalog.new_targets);
-    if settings.integer("RecentPrograms",1)==2 {
+    if settings.integer("RecentPrograms",1)==2||settings.boolean("SearchTrack",true) {
         match frequent(&catalog,&settings){
             Ok(items)=>catalog.frequent=items,
             Err(e)=>catalog.warnings.push(format!("无法读取常用程序：{e}")),
@@ -649,6 +649,8 @@ fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String
             (Some(a),Some(b))=>Usage{rank:a.rank.max(b.rank),timestamp:a.timestamp.max(b.timestamp)},
             (Some(a),None)=>a,(None,Some(b))=>b,(None,None)=>continue,
         };
+        let key=n.appid.as_ref().map(|id|format!("APP:{}",id.to_lowercase())).unwrap_or_else(||n.target().to_lowercase());
+        if !settings.frequent_visible(&key,usage.timestamp){continue;}
         ranked.push((n,usage));
     }
     ranked.sort_by(|(a,ar),(b,br)|order(*ar,*br).then_with(||a.name().cmp(b.name())));

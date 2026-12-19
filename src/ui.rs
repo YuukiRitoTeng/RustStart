@@ -51,6 +51,8 @@ struct Menu {
     catalog:Catalog,
     page:Page,
     navigation:Vec<Page>,
+    tree_ticket:u64,
+    tree_children:HashMap<String,(u64,Option<Vec<Node>>)>,
     context:Option<(Node,bool)>,
     jump_context:Option<JumpEntry>,
     pending_drop:Option<PendingDrop>,
@@ -86,6 +88,7 @@ fn icon(node:&Node,size:f32)->AnyElement{
     div().size(px(size)).rounded_md().bg(rgba(0x52727b99)).flex().items_center().justify_center()
         .child(if node.folder(){"▰".into()}else{node.name().chars().next().unwrap_or('?').to_string()}).into_any_element()
 }
+fn show_programs_for_style(settings:&RuntimeSettings)->bool{settings.style()!=MenuStyle::Win7||settings.integer("ProgramsStyle",1)!=2}
 fn power_label(p:PowerCommand)->&'static str{
     use PowerCommand::*;
     match p{Lock=>"锁定",Sleep=>"睡眠",Hibernate=>"休眠",LogOff=>"注销",Restart=>"重启",Shutdown=>"关机",
@@ -138,7 +141,7 @@ impl Menu{
             Err(_)=>None,
         };
         let (theme,skin_error)=match crate::skin_port::load(&settings){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
-        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),
+        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);
@@ -159,7 +162,7 @@ impl Menu{
             HookEvent::Toggle(anchor)=>{
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
                     if hooks::toggle_own_window(h.hwnd(),anchor){
-                        self.page=if self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
+                        self.page=if self.settings.style()==MenuStyle::Win7&&self.settings.integer("ProgramsStyle",1)==1&&self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.tree_children.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);});
                         if self.settings.integer("SearchBox",1)==1&&self.settings.boolean("SearchSelect",true){self.search.update(cx,|state,cx|state.focus(window,cx));}else{self.menu_focus.focus(window,cx);}
                         self.scroll.set_offset(point(px(0.),px(0.)));
@@ -180,7 +183,7 @@ impl Menu{
                     else{window.activate_window();}
                 }
                 if action==InstanceAction::Settings&&self.settings.boolean("EnableSettings",true){
-                    self.page=Page::Settings;self.navigation.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
+                    self.page=Page::Settings;self.navigation.clear();self.tree_children.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
                     self.search.update(cx,|state,cx|state.set_value("",window,cx));self.menu_focus.focus(window,cx);
                 }
             }
@@ -219,6 +222,8 @@ impl Menu{
                             this.settings.order.insert("pinned".into(),catalog.pinned.iter().map(|n|n.item.name_hash()).collect());this.persist();
                         }
                         this.catalog=catalog;
+                        // Expanded rows must not retain entries from a removed program.
+                        this.tree_children.clear();
                     }
                     Err(e)=>this.error=Some(e)
                 }
@@ -264,7 +269,11 @@ impl Menu{
                 && search_match::matches(query.trim(),n.name(),self.settings.boolean("SearchSubWord",true))
             }).collect();
             let lower=query.to_lowercase();
-            nodes.sort_by_key(|n|{let name=n.name().to_lowercase();(if name==lower{0}else if name.starts_with(&lower){1}else{2},name)});
+            nodes.sort_by_key(|n|{
+                let name=n.name().to_lowercase();
+                let rank=if self.settings.boolean("SearchTrack",true){self.catalog.frequent.iter().position(|f|f.target().eq_ignore_ascii_case(n.target())).unwrap_or(usize::MAX)}else{usize::MAX};
+                (if name==lower{0}else if name.starts_with(&lower){1}else{2},rank,name)
+            });
             output.extend(nodes.into_iter().take(100).map(shell_port::search_entry));
             let mut seen=output.iter().map(|e|e.target.to_lowercase()).collect::<HashSet<_>>();
             output.extend(self.path_results.iter().filter(|e|seen.insert(e.target.to_lowercase())).cloned());
@@ -339,6 +348,49 @@ impl Menu{
                 cx.notify();
             });
         }).detach();
+    }
+    fn inline_programs(&self)->bool{
+        matches!(self.page,Page::Programs)&&self.settings.style()==MenuStyle::Win7&&self.settings.integer("ProgramsStyle",1)==1
+    }
+    fn tree_expanded(&self,node:&Node)->bool{self.tree_children.contains_key(node.target())}
+    fn toggle_tree(&mut self,node:&Node,cx:&mut Context<Self>){
+        if !node.folder(){self.node_click(node,cx);return;}
+        let key=node.target().to_owned();
+        if self.tree_children.remove(&key).is_some(){cx.notify();return;}
+        self.tree_ticket=self.tree_ticket.wrapping_add(1);
+        let ticket=self.tree_ticket;
+        self.tree_children.insert(key.clone(),(ticket,None));
+        let roots=node.roots();let settings=self.settings.clone();
+        let task=cx.background_spawn(async move{shell_port::children(roots,settings)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                if !this.tree_children.get(&key).is_some_and(|(t,_)|*t==ticket){return;}
+                match result{
+                    Ok(mut rows)=>{shell_port::mark_new(&mut rows,&this.catalog.new_targets);this.tree_children.insert(key,(ticket,Some(rows)));},
+                    Err(e)=>{this.tree_children.remove(&key);this.error=Some(e);}
+                }
+                cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    fn tree_rows(&self)->Vec<(Node,usize,bool)>{
+        let mut top=self.catalog.programs.clone();
+        if self.settings.boolean("AllProgramsMetro",true){
+            let item=ruststart::openshell::programs_tree::apps_folder("应用".into(),self.catalog.apps.iter().any(|n|n.item.is_new));
+            top.push(Node{item,icon:None,appid:None,folder_target:None});
+        }
+        ruststart::openshell::programs_tree::flatten_visible(&top,|n|n.target().to_lowercase(),|n|{
+            self.tree_children.get(n.target()).and_then(|(_,rows)|rows.as_deref())
+        }).into_iter().map(|(node,depth)|(node.clone(),depth,self.tree_children.get(node.target()).is_some_and(|(_,rows)|rows.is_none()))).collect()
+    }
+    fn program_tree(&self,cx:&mut Context<Self>)->AnyElement{
+        let mut tree=div().flex().flex_col().gap_1();
+        for (i,(node,depth,loading)) in self.tree_rows().into_iter().enumerate(){
+            tree=tree.child(div().pl(px((depth.min(10)*14)as f32)).child(self.node_row(&node,false,format!("tree-{depth}-{i}"),false,cx)));
+            if loading{tree=tree.child(div().pl(px(((depth+1).min(10)*14)as f32+8.)).text_xs().child("正在加载…"));}
+        }
+        tree.into_any_element()
     }
     fn node_click(&mut self,node:&Node,cx:&mut Context<Self>){
         if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
@@ -474,6 +526,16 @@ impl Menu{
         }
         cx.notify();
     }
+    fn open_jump(&mut self,row:JumpEntry,cx:&mut Context<Self>){
+        let task=cx.background_spawn(async move{shell_port::open_jump(row)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                match result{Ok(())=>if let Some(h)=&this.hook{h.dismiss();},Err(e)=>this.error=Some(e)}
+                cx.notify();
+            });
+        }).detach();
+    }
     fn show_jumps(&mut self,n:Node,cx:&mut Context<Self>){
         let Some(id)=n.appid.clone()else{self.error=Some("无法取得应用模型 ID".into());cx.notify();return;};
         let title=format!("{} · 跳转列表",n.name());self.navigate(Page::Jumps(title.clone(),Vec::new()),cx);
@@ -489,6 +551,24 @@ impl Menu{
                 cx.notify();
             });
         }).detach();
+    }
+    fn filetime_now()->u64{
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|t|u64::try_from(t.as_nanos()/100).ok()).unwrap_or(0)+ruststart::openshell::new_programs::UNIX_EPOCH
+    }
+    fn remove_recent(&mut self,node:&Node,cx:&mut Context<Self>){
+        if self.settings.integer("RecentPrograms",1)==2{
+            let key=node.appid.as_ref().map(|id|format!("APP:{}",id.to_lowercase())).unwrap_or_else(||node.target().to_lowercase());
+            self.settings.frequent_hidden.insert(key,Self::filetime_now());
+        }else{
+            self.settings.recent.remove(node.target());
+            if let Some(id)=&node.appid{self.settings.recent.remove(&format!("APP:{id}"));}
+        }
+        self.persist();self.context=None;self.refresh(cx);
+    }
+    fn clear_recent(&mut self,cx:&mut Context<Self>){
+        if self.settings.integer("RecentPrograms",1)==2{self.settings.frequent_cleared_at=Self::filetime_now();self.settings.frequent_hidden.clear();}
+        else{self.settings.recent.clear();}
+        self.persist();self.refresh(cx);
     }
     fn recent(&self)->Vec<Node>{
         match self.settings.integer("RecentPrograms",1){
@@ -535,7 +615,7 @@ impl Menu{
         if key=="menu"||(key=="f10"&&modifiers.shift){
             if let Some(row)=current.and_then(|i|rows.get(i)){
                 match &row.action{
-                    RowAction::Node(node,pinned) if self.settings.boolean("EnableContextMenu",true)=>self.context=Some((node.clone(),*pinned)),
+                    RowAction::Node(node,pinned) if self.settings.boolean("EnableContextMenu",true)&&!node.item.is_apps_folder=>self.context=Some((node.clone(),*pinned)),
                     RowAction::Jump(jump)=>self.jump_context=Some(jump.clone()),
                     RowAction::Search(entry)=>if let Some(node)=self.catalog.search.iter().find(|n|n.target().eq_ignore_ascii_case(&entry.target)){self.context=Some((node.clone(),false));},
                     _=>{},
@@ -543,7 +623,25 @@ impl Menu{
                 cx.stop_propagation();cx.notify();return;
             }
         }
+        if key=="enter"&&!modifiers.control&&!modifiers.alt&&!modifiers.platform{
+            if let Some(row)=current.and_then(|i|rows.get(i)){
+                match &row.action{
+                    RowAction::Node(node,_) if row.id.starts_with("tree-")&&node.folder()=>self.toggle_tree(node,cx),
+                    RowAction::Node(node,_)=>self.node_click(node,cx),
+                    RowAction::Command(item)=>self.command(item.clone(),window,cx),
+                    RowAction::Search(entry)=>self.launch(&entry.target,None,false,cx),
+                    RowAction::Jump(item)=>self.open_jump(item.clone(),cx),
+                }
+                cx.stop_propagation();cx.notify();return;
+            }
+        }
         if modifiers.control||modifiers.alt||modifiers.platform{return;}
+        if !searching&&matches!(self.page,Page::Home)&&matches!(self.settings.integer("RecentProgKeys",3),2|3)&&(current.is_some()||self.menu_focus.is_focused(window)){
+            if let Some(digit)=key.parse::<usize>().ok().filter(|n|*n<10){
+                let index=if digit==0{9}else{digit-1};
+                if let Some(node)=self.recent().get(index).cloned(){self.launch(node.target(),None,false,cx);cx.stop_propagation();return;}
+            }
+        }
         if searching&&current.is_none()&&matches!(key,"up"|"down"){
             let count=self.results(cx).len();
             if count>0{
@@ -558,6 +656,26 @@ impl Menu{
             "left" if current.is_some()=>Direction::Left,"right" if current.is_some()=>Direction::Right,
             _=>return,
         };
+        if let Some(index)=current{
+            let row=&rows[index];
+            if row.id.starts_with("tree-")&&matches!(direction,Direction::Left|Direction::Right){
+                if let RowAction::Node(node,_)=&row.action{
+                    let depth=|r:&RowFocus|r.id.strip_prefix("tree-").and_then(|s|s.split('-').next()).and_then(|s|s.parse::<usize>().ok());
+                    let level=depth(row).unwrap_or(0);
+                    if direction==Direction::Right&&node.folder(){
+                        if !self.tree_expanded(node){self.toggle_tree(node,cx);}
+                        else if let Some(next)=rows.get(index+1).filter(|r|depth(r).is_some_and(|d|d>level)){next.focus.focus(window,cx);next.anchor.scroll_to(window,cx);}
+                        cx.stop_propagation();cx.notify();return;
+                    }
+                    if direction==Direction::Left{
+                        if self.tree_expanded(node){self.toggle_tree(node,cx);cx.stop_propagation();return;}
+                        if let Some(parent)=rows[..index].iter().rev().find(|r|depth(r).is_some_and(|d|d<level)){
+                            parent.focus.focus(window,cx);parent.anchor.scroll_to(window,cx);cx.stop_propagation();cx.notify();return;
+                        }
+                    }
+                }
+            }
+        }
         if direction==Direction::Right{
             if let Some(row)=current.and_then(|i|rows.get(i)){
                 match &row.action{
@@ -578,23 +696,27 @@ impl Menu{
     fn node_row(&self,node:&Node,pinned:bool,id:String,grid:bool,cx:&mut Context<Self>)->AnyElement{
         let n=node.clone();let ctx_node=node.clone();
         let folder=node.folder();
+        let tree=id.starts_with("tree-");
+        let recent_number=id.strip_prefix("recent-").and_then(|i|i.parse::<usize>().ok()).filter(|i|*i<10&&self.settings.integer("RecentProgKeys",3)==2);
+        let display_name=if let Some(i)=recent_number{format!("{}. {}",(i+1)%10,node.name())}else{node.name().to_owned()};
+        let expanded=tree&&self.tree_expanded(node);
         let id=format!("{id}-{}",node.target());
         let (focus,anchor)=self.row_focus(&id,0,RowAction::Node(node.clone(),pinned),cx);
-        let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(node.name().to_owned()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_lg().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
-            .on_click(cx.listener(move|this,_,_,cx|this.node_click(&n,cx)));
+        let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_lg().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
+            .on_click(cx.listener(move|this,_,_,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{this.node_click(&n,cx);}));
         if grid{
             row=row.w(px(102.)).h(px(self.icon_size("LargeIconSize",34.).max(34.)+54.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
-                .child(icon(node,self.icon_size("LargeIconSize",34.))).child(div().max_w_full().text_sm().overflow_hidden().child(node.name().to_owned()));
+                .child(icon(node,self.icon_size("LargeIconSize",34.))).child(div().max_w_full().text_sm().overflow_hidden().child(display_name.clone()));
         }else{
             row=row.w_full().h(px(self.icon_size("SmallIconSize",24.).max(24.)+16.)).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.)))
-                .child(div().flex_1().overflow_hidden().text_sm().child(node.name().to_owned()));
-            if folder{row=row.child("›");}
+                .child(div().flex_1().overflow_hidden().text_sm().child(display_name));
+            if folder{row=row.child(if expanded{"⌄"}else{"›"});}
         }
         if node.item.is_new && self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
-        if self.settings.boolean("EnableContextMenu",true){
+        if self.settings.boolean("EnableContextMenu",true)&&!node.item.is_apps_folder{
             row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.context=Some((ctx_node.clone(),pinned));cx.notify();}));
         }
-        if self.settings.boolean("EnableDragDrop",true){
+        if self.settings.boolean("EnableDragDrop",true)&&!node.item.is_apps_folder{
             let drag=DragItem{node:node.clone(),pinned};row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())));
             if pinned {
                 let hash=node.item.name_hash();
@@ -640,7 +762,16 @@ impl Menu{
         for (value,name,style) in [(0,"经典单列",MenuStyle::Classic1),(1,"经典双列",MenuStyle::Classic2),(2,"Windows 7 双列",MenuStyle::Win7)]{
             styles=styles.child(control(format!("style-{value}"),name,self.settings.style()==style,cx.listener(move|this,_,_,cx|this.set("MenuStyle",SettingValue::Int(value),cx))));
         }
-        panel=panel.child(styles).child(div().text_lg().child("触发设置"));
+        panel=panel.child(styles);
+        if self.settings.style()==MenuStyle::Win7{
+            let mut modes=div().flex().gap_2();
+            for (value,label) in [(0,"独立程序列表"),(1,"内嵌程序树"),(2,"隐藏全部程序入口")]{
+                modes=modes.child(control(format!("programs-style-{value}"),label,self.settings.integer("ProgramsStyle",1)==value,cx.listener(move|this,_,_,cx|this.set("ProgramsStyle",SettingValue::Int(value),cx))));
+            }
+            panel=panel.child(div().text_lg().child("全部程序")).child(modes);
+        }
+        panel=panel.child(div().text_lg().child("触发设置"));
+
         for (key,label) in [("WinKey","Win 单键"),("MouseClick","开始按钮左键")] {
             let classic=self.settings.integer(key,1)==1;
             panel=panel.child(div().flex().items_center().justify_between().child(label)
@@ -694,7 +825,7 @@ impl Menu{
         panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
-        for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
+        for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
             let mut row=div().w_full().flex().items_center().justify_between().child(label);
@@ -705,7 +836,7 @@ impl Menu{
             }
             panel=panel.child(row);
         }
-        for (key,label,default,min,max,step) in [("SmallIconSize","小图标尺寸",24,12,64,4),("LargeIconSize","大图标尺寸",34,12,64,4),("MaxRecentDocuments","最近文档数量",15,0,100,1)]{
+        for (key,label,default,min,max,step) in [("SmallIconSize","小图标尺寸",24,12,64,4),("LargeIconSize","大图标尺寸",34,12,64,4),("MaxRecentDocuments","最近文档数量",15,0,100,1),("MaxRecentPrograms","最近程序数量",10,1,40,1)]{
             let value=self.settings.integer(key,default);let value=if value<0{default}else{value};
             panel=panel.child(div().flex().items_center().justify_between().child(label).child(div().flex().items_center().gap_2()
                 .child(control(format!("{key}-less"),"−",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value-step).max(min)),cx))))
@@ -719,7 +850,12 @@ impl Menu{
         panel=panel.child(div().text_lg().child("最近使用")).child(div().flex().gap_2()
             .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
             .child(control("recent-on","最近启动",self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
-            .child(control("recent-clear","清空历史",false,cx.listener(|this,_,_,cx|{this.settings.recent.clear();this.persist();cx.notify();}))));
+            .child(control("recent-clear","清空历史",false,cx.listener(|this,_,_,cx|this.clear_recent(cx)))));
+        let mut keys=div().flex().gap_2();
+        for (value,label) in [(0,"无数字键"),(2,"显示数字键"),(3,"隐藏数字键")]{
+            keys=keys.child(control(format!("recent-keys-{value}"),label,self.settings.integer("RecentProgKeys",3)==value,cx.listener(move|this,_,_,cx|this.set("RecentProgKeys",SettingValue::Int(value),cx))));
+        }
+        panel=panel.child(div().text_sm().child("最近程序访问键")).child(keys);
         panel=panel.child(control("frequent-programs","常用程序（Windows 使用记录）",self.settings.integer("RecentPrograms",1)==2,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(2),cx))));
         panel=panel.child(control("customize","自定义菜单",false,cx.listener(|this,_,window,cx|{
             let key=match this.settings.style(){MenuStyle::Classic1=>"MenuItems1",MenuStyle::Classic2=>"MenuItems2",MenuStyle::Win7=>"MenuItems7"};
@@ -775,15 +911,22 @@ impl Render for Menu {
             if results.is_empty()&&!self.searching {list=list.child("没有匹配的应用或文件");}
             body=body.child(list);
         }else{
+            let inline_programs=self.inline_programs();
             match &self.page{
-                Page::Home=>{
+                Page::Home|Page::Programs if matches!(self.page,Page::Home)||inline_programs=>{
                     let recent=if self.settings.integer("RecentPrograms",1)==0{Vec::new()}else{self.recent()};
                     let mut left=div().flex().flex_col().flex_1().min_w(px(0.)).gap_3();
+                    if inline_programs{
+                        left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("全部程序"))
+                            .child(control("close-program-tree","‹ 返回固定项",false,cx.listener(|this,_,_,cx|this.back(cx)))))
+                            .child(self.program_tree(cx));
+                    }else{
                     if self.settings.boolean("RecentProgsTop",false)&&!layout.no_implicit_recent&&!recent.is_empty(){
                         left=left.child(div().text_lg().child(if self.settings.integer("RecentPrograms",1)==2{"常用程序"}else{"最近使用"}));
                         for (i,n) in recent.iter().enumerate(){left=left.child(self.node_row(n,false,format!("recent-{i}"),false,cx));}
                     }
-                    left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("已固定")).child(control("all-apps","全部应用 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx)))));
+                    let show_programs=show_programs_for_style(&self.settings);
+                    left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("已固定")).when(show_programs,|row|row.child(control("all-apps","全部程序 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Programs,cx))))));
                     let mut pinned=div().id("pin-grid").w_full().min_h(px(88.)).flex().flex_wrap().gap_1();
                     for (i,n) in self.catalog.pinned.iter().enumerate(){pinned=pinned.child(self.node_row(n,true,format!("pin-{i}"),true,cx));}
                     if self.catalog.pinned.is_empty(){pinned=pinned.child(div().text_sm().text_color(rgb(0xb6cbd2)).p_3().child(if self.loading{"正在载入固定项…"}else{"在全部应用中右键固定，或拖入此处"}));}
@@ -794,11 +937,12 @@ impl Render for Menu {
                         for (i,n) in recent.iter().enumerate(){left=left.child(self.node_row(n,false,format!("recent-{i}"),false,cx));}
                     }
 
+                    }
                     let mut right=div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba((self.theme.secondary<<8)|0x55)).text_color(rgb(self.theme.secondary_text));
                     let mut second=false;
                     for (i,item) in layout.items.iter().enumerate(){
                         if item.kind==ItemKind::ColumnBreak{second=true;continue;}
-                        if item.is_command("search_box"){continue;}
+                        if item.is_command("search_box")||(inline_programs||!show_programs_for_style(&self.settings))&&item.is_command("programs"){continue;}
                         let row=self.command_row(item,format!("root-{i}"),usize::from(second&&layout.style!=MenuStyle::Classic1),cx);
                         if second&&layout.style!=MenuStyle::Classic1{right=right.child(row);}else{left=left.child(row);}
                     }
@@ -806,6 +950,7 @@ impl Render for Menu {
                     if layout.style!=MenuStyle::Classic1{columns=columns.child(right);}
                     body=body.child(columns);
                 }
+                Page::Home=>unreachable!("home layout guard"),
                 Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_,_,_)=>{
                     let nodes=match &self.page{Page::Programs=>self.catalog.programs.clone(),Page::Apps=>self.catalog.apps.clone(),Page::Recent=>self.recent(),Page::Folder(_,nodes,_,_)=>nodes.clone(),_=>Vec::new()};
                     let mut list=div().flex().flex_col().p_2().gap_1();
@@ -902,16 +1047,7 @@ impl Render for Menu {
                             let (focus,anchor)=self.row_focus(&id,0,RowAction::Jump(item.clone()),cx);
                             list=list.child(div().id(SharedString::from(id)).role(Role::Button).aria_label(item.label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).px_3().py_2().rounded_md().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
                                 .child(item.label.clone())
-                                .on_click(cx.listener(move|_this,_,_,cx|{
-                                    let row=open.clone();let task=cx.background_spawn(async move{shell_port::open_jump(row)});
-                                    cx.spawn(async move|this,cx|{
-                                        let result=task.await;
-                                        let _=this.update(cx,|this,cx|{
-                                            match result{Ok(())=>if let Some(h)=&this.hook{h.dismiss();},Err(e)=>this.error=Some(e)}
-                                            cx.notify();
-                                        });
-                                    }).detach();
-                                }))
+                                .on_click(cx.listener(move|this,_,_,cx|this.open_jump(open.clone(),cx)))
                                 .on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.jump_context=Some(row.clone());cx.notify();})));
                         }
                     }
@@ -926,7 +1062,7 @@ impl Render for Menu {
             .bg(rgba((self.theme.main<<8)|opacity)).text_color(rgb(self.theme.text))
             .when_some(self.theme.font.clone(),|s,font|s.font_family(font)).when_some(self.theme.font_size,|s,size|s.text_size(px(size)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.handle_menu_key(event,window,cx)));
-        if !searching&&!matches!(self.page,Page::Home){
+        if !searching&&!matches!(self.page,Page::Home)&&!self.inline_programs(){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
         if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Customize(_, _)|Page::Backup(_)){
@@ -947,6 +1083,10 @@ impl Render for Menu {
                     this.native_context(target.clone(),cx);
                 }))})
                 .child(control("context-close","关闭",false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
+            if self.recent().iter().any(|n|n.target().eq_ignore_ascii_case(node.target())){
+                let n=node.clone();
+                actions=actions.child(control("recent-remove","从最近使用移除",false,cx.listener(move|this,_,_,cx|this.remove_recent(&n,cx))));
+            }
             if shell_port::editable(node.target()){
                 let n=node.clone();let d=node.clone();
                 actions=actions.child(div().flex().gap_2()

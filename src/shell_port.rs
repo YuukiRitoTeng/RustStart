@@ -1,0 +1,326 @@
+//! Windows Shell adapter for the Open-Shell data model. All COM objects remain
+//! inside their apartment; only plain Rust data is passed to GPUI.
+use crate::platform;
+use ruststart::{config_dir, Entry, Kind};
+use ruststart::openshell::{menu_history::{PinFolders,PinnedMode},programs_tree::{self,ProgramItem,ShellProgram,SavedOrder},runtime_settings::RuntimeSettings};
+use std::{collections::{HashMap,HashSet},fs,path::{Path,PathBuf},ptr};
+use windows::{core::{GUID,Interface,PCWSTR,PWSTR,w},
+    Win32::{Foundation::PROPERTYKEY,System::{SystemServices::SFGAO_FLAGS,Com::{CoInitializeEx,CoUninitialize,CoTaskMemFree,CoCreateInstance,COINIT_MULTITHREADED,CLSCTX_INPROC_SERVER,CLSCTX_LOCAL_SERVER,IPersistFile}},
+    UI::Shell::{*,Common::IObjectArray,PropertiesSystem::PSGetPropertyKeyFromName}}};
+
+fn result<T>(r:windows::core::Result<T>)->Result<T,String>{r.map_err(|e|e.to_string())}
+struct Apartment(bool);
+impl Apartment {
+    fn new()->Result<Self,String>{
+        let hr=unsafe{CoInitializeEx(None,COINIT_MULTITHREADED)};
+        // GPUI may already own an STA on its UI thread.
+        if hr.0 as u32==0x80010106 {return Ok(Self(false));}
+        result(hr.ok())?;Ok(Self(true))
+    }
+}
+impl Drop for Apartment{fn drop(&mut self){if self.0{unsafe{CoUninitialize()}}}}
+fn wide(s:&str)->Vec<u16>{s.encode_utf16().chain(Some(0)).collect()}
+fn text(p:PWSTR)->Option<String>{
+    if p.0.is_null(){return None;}
+    let s=unsafe{p.to_string().ok()};
+    unsafe{CoTaskMemFree(Some(p.0.cast()))};s
+}
+fn display(item:&IShellItem,kind:SIGDN)->Option<String>{text(unsafe{item.GetDisplayName(kind)}.ok()?)}
+fn parse(target:&str)->Result<IShellItem,String>{
+    if target.contains('\0'){return Err("无效的 Shell 目标".into());}
+    result(unsafe{SHCreateItemFromParsingName(PCWSTR(wide(target).as_ptr()),None)})
+}
+fn folder(id:&GUID)->Result<IShellItem,String>{result(unsafe{SHGetKnownFolderItem(id,KF_FLAG_DEFAULT,None)})}
+fn folder_path(id:&GUID)->Result<PathBuf,String>{
+    let p=result(unsafe{SHGetKnownFolderPath(id,KF_FLAG_DEFAULT,None)})?;
+    text(p).map(PathBuf::from).ok_or("无法读取已知文件夹".into())
+}
+
+fn known(name:&str)->Option<GUID>{
+    Some(match name {
+        "FOLDERID_AdminTools"=>FOLDERID_AdminTools,"FOLDERID_CommonAdminTools"=>FOLDERID_CommonAdminTools,
+        "FOLDERID_CommonPrograms"=>FOLDERID_CommonPrograms,"FOLDERID_CommonStartup"=>FOLDERID_CommonStartup,
+        "FOLDERID_ComputerFolder"=>FOLDERID_ComputerFolder,"FOLDERID_ConnectionsFolder"=>FOLDERID_ConnectionsFolder,
+        "FOLDERID_ControlPanelFolder"=>FOLDERID_ControlPanelFolder,"FOLDERID_Desktop"=>FOLDERID_Desktop,
+        "FOLDERID_Documents"=>FOLDERID_Documents,"FOLDERID_DocumentsLibrary"=>FOLDERID_DocumentsLibrary,
+        "FOLDERID_Downloads"=>FOLDERID_Downloads,"FOLDERID_Favorites"=>FOLDERID_Favorites,"FOLDERID_Fonts"=>FOLDERID_Fonts,
+        "FOLDERID_Libraries"=>FOLDERID_Libraries,"FOLDERID_Links"=>FOLDERID_Links,"FOLDERID_Music"=>FOLDERID_Music,
+        "FOLDERID_MusicLibrary"=>FOLDERID_MusicLibrary,"FOLDERID_NetworkFolder"=>FOLDERID_NetworkFolder,
+        "FOLDERID_Pictures"=>FOLDERID_Pictures,"FOLDERID_PicturesLibrary"=>FOLDERID_PicturesLibrary,
+        "FOLDERID_PrintersFolder"=>FOLDERID_PrintersFolder,"FOLDERID_Programs"=>FOLDERID_Programs,
+        "FOLDERID_Recent"=>FOLDERID_Recent,"FOLDERID_RecordedTVLibrary"=>FOLDERID_RecordedTVLibrary,
+        "FOLDERID_Startup"=>FOLDERID_Startup,"FOLDERID_UsersFiles"=>FOLDERID_UsersFiles,
+        "FOLDERID_Videos"=>FOLDERID_Videos,"FOLDERID_VideosLibrary"=>FOLDERID_VideosLibrary,
+        _=>return None,
+    })
+}
+pub fn known_targets(names:&[String])->Result<Vec<String>,String>{
+    let _apartment=Apartment::new()?;
+    let mut targets=Vec::new();
+    for name in names {
+        if let Some(id)=known(name) {
+            if let Ok(item)=folder(&id) {
+                if let Some(target)=display(&item,SIGDN_DESKTOPABSOLUTEPARSING){targets.push(target);}
+            }
+        }
+    }
+    if targets.is_empty(){Err("当前系统不提供该 Shell 文件夹".into())}else{Ok(targets)}
+}
+
+#[derive(Clone,Debug)]
+pub struct Node {
+    pub item:ProgramItem,
+    pub icon:Option<PathBuf>,
+    pub appid:Option<String>,
+}
+impl Node{
+    pub fn target(&self)->&str{&self.item.primary.target}
+    pub fn name(&self)->&str{&self.item.primary.display_name}
+    pub fn folder(&self)->bool{self.item.primary.is_folder}
+    pub fn roots(&self)->Vec<String>{
+        if self.item.is_apps_folder{return vec!["shell:AppsFolder".into()];}
+        std::iter::once(self.target().to_owned()).chain(self.item.secondary.iter().map(|s|s.target.clone())).collect()
+    }
+}
+#[derive(Default)]
+pub struct Catalog{
+    pub pinned:Vec<Node>,pub programs:Vec<Node>,pub apps:Vec<Node>,pub search:Vec<Node>,pub settings:Vec<Node>,
+    pub warnings:Vec<String>,
+}
+fn appid(item:&IShellItem)->Option<String>{
+    let item:IShellItem2=item.cast().ok()?;
+    let mut key=PROPERTYKEY::default();
+    unsafe{PSGetPropertyKeyFromName(w!("System.AppUserModel.ID"),&mut key)}.ok()?;
+    text(unsafe{item.GetString(&key)}.ok()?).filter(|s|!s.is_empty())
+}
+fn node(item:&IShellItem,in_programs:bool,modern_container:bool)->Option<(ShellProgram,Option<PathBuf>,Option<String>)>{
+    let mut name=display(item,SIGDN_NORMALDISPLAY)?;
+    if name.is_empty()||name.starts_with("@{"){return None;}
+    let target=display(item,SIGDN_DESKTOPABSOLUTEPARSING)?;
+    let relative=display(item,SIGDN_PARENTRELATIVEPARSING).unwrap_or_else(||name.clone());
+    // The identity suffix disambiguates identically named pins on disk, not in the UI.
+    if ruststart::config_dir().ok().is_some_and(|root|Path::new(&target).parent()==Some(root.join("Pinned").as_path())) {
+        if let Some((prefix,suffix))=name.rsplit_once(" ["){
+            if suffix.len()==9 && suffix.ends_with(']') && suffix[..8].bytes().all(|b|b.is_ascii_hexdigit()) {name=prefix.to_owned();}
+        }
+    }
+    // SFGAO_FOLDER and SFGAO_HIDDEN, matching ProgramsTree.cpp.
+    let flags=unsafe{item.GetAttributes(SFGAO_FLAGS(0x2000_0000|0x0008_0000))}.ok()?.0;
+    let appid=appid(item).or_else(||modern_container.then(||relative.clone()));
+    let is_modern=appid.as_ref().is_some_and(|id|id.contains('!'));
+    let program=ShellProgram{target:target.clone(),display_name:name,relative_parsing_name:relative,
+        is_folder:flags&0x2000_0000!=0&&!modern_container,hidden:flags&0x0008_0000!=0,is_modern,
+        is_desktop_app:appid.as_deref()==Some("Microsoft.Windows.Desktop"),is_new:false,in_programs};
+    if program.hidden{return None;}
+    let icon=platform::icon_for_target(&target);
+    Some((program,icon,appid))
+}
+type RawNode=(ShellProgram,Option<PathBuf>,Option<String>);
+fn enumerate(item:&IShellItem,in_programs:bool,modern:bool)->Result<Vec<RawNode>,String>{
+    let e:IEnumShellItems=result(unsafe{item.BindToHandler(None,&BHID_EnumItems)})?;
+    let mut rows=Vec::new();
+    loop {
+        let mut row=[None];let mut count=0;
+        result(unsafe{e.Next(&mut row,Some(&mut count))})?;
+        if count==0{break;}
+        if let Some(item)=row[0].take(){if let Some(n)=node(&item,in_programs,modern){rows.push(n);}}
+    }
+    Ok(rows)
+}
+fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,order_key:&str)->Result<Vec<Node>,String>{
+    let mut data=HashMap::new();
+    let mut sources=Vec::new();
+    for target in roots {
+        let mut source=Vec::new();
+        match parse(target).and_then(|f|enumerate(&f,in_programs,modern)){
+            Ok(rows)=>for (p,icon,appid) in rows{data.insert(p.target.clone(),(icon,appid));source.push(p);},
+            Err(e) if roots.len()==1=>return Err(e),
+            Err(_)=>{},
+        }
+        sources.push(source);
+    }
+    let mut iter=sources.into_iter();
+    let mut merged=programs_tree::merge_programs(iter.next().unwrap_or_default(),iter.next().unwrap_or_default(),true,settings.boolean("HideProgramsMetro",false)&&!modern);
+    // Preserve other shell roots if a custom menu provides more than two.
+    for more in iter {merged.extend(programs_tree::merge_programs(more,[],false,false));}
+    let order=settings.order.get(order_key).map(|h|SavedOrder::from_hashes(h.clone())).unwrap_or_default();
+    programs_tree::sort_programs(&mut merged,&order,settings.boolean("FoldersFirst",false),|a,b|{
+        let a=wide(a);let b=wide(b);
+        unsafe{StrCmpLogicalW(PCWSTR(a.as_ptr()),PCWSTR(b.as_ptr()))}.cmp(&0)
+    });
+    Ok(merged.into_iter().map(|item|{let(icon,appid)=data.remove(&item.primary.target).unwrap_or_default();Node{item,icon,appid}}).collect())
+}
+pub fn children(roots:Vec<String>,settings:RuntimeSettings)->Result<Vec<Node>,String>{
+    let _apartment=Apartment::new()?;
+    let modern=roots.first().is_some_and(|s|s.eq_ignore_ascii_case("shell:AppsFolder"));
+    let key=roots.first().cloned().unwrap_or_default();
+    list(&roots,false,modern,&settings,&key)
+}
+fn pin_folders()->Result<PinFolders,String>{
+    Ok(PinFolders{user_start_menu:folder_path(&FOLDERID_StartMenu)?,common_start_menu:folder_path(&FOLDERID_CommonStartMenu).ok(),
+        dedicated:config_dir().map_err(|e|e.to_string())?.join("Pinned")})
+}
+fn roots_to_strings(r:ruststart::openshell::menu_history::MenuRoots)->Vec<String>{
+    std::iter::once(r.primary).chain(r.secondary).map(|p|p.to_string_lossy().into_owned()).collect()
+}
+pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
+    let _apartment=Apartment::new()?;
+    let mut catalog=Catalog::default();
+    let pins=pin_folders()?;
+    if settings.pinned_mode()==PinnedMode::DedicatedFolder{fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;}
+    let roots=roots_to_strings(pins.menu_roots(settings.pinned_mode(),false,true));
+    let program_roots=known_targets(&["FOLDERID_Programs".into(),"FOLDERID_CommonPrograms".into()])?;
+    match list(&roots,false,false,&settings,"pinned"){
+        Ok(v)=>catalog.pinned=v.into_iter().filter(|n|!n.roots().iter().any(|r|program_roots.iter().any(|p|p.eq_ignore_ascii_case(r)))).collect(),
+        Err(e)=>catalog.warnings.push(e),
+    }
+    match list(&program_roots,true,false,&settings,"programs"){Ok(v)=>catalog.programs=v,Err(e)=>catalog.warnings.push(e)}
+    match list(&["shell:AppsFolder".into()],false,true,&settings,"apps"){Ok(v)=>catalog.apps=v,Err(e)=>catalog.warnings.push(e)}
+    if let Ok(roots)=known_targets(&["FOLDERID_ControlPanelFolder".into()]){
+        match list(&roots,false,false,&settings,"control-panel"){
+            Ok(v)=>catalog.settings=v,Err(e)=>catalog.warnings.push(e),
+        }
+    }
+    // Shell identities, not a hardcoded twelve-app sample.
+    catalog.search=catalog.apps.clone();
+    let mut seen:HashSet<String>=catalog.search.iter().map(|n|n.target().to_lowercase()).collect();
+    let mut todo:Vec<(Node,usize)>=catalog.programs.iter().cloned().map(|n|(n,0)).collect();
+    let mut folders=HashSet::new();
+    while let Some((n,depth))=todo.pop(){
+        if n.folder(){
+            if depth<10&&folders.insert(n.target().to_lowercase()){
+                if let Ok(items)=list(&n.roots(),false,false,&settings,n.target()){todo.extend(items.into_iter().map(|n|(n,depth+1)));}
+            }
+        }else if seen.insert(n.target().to_lowercase()){catalog.search.push(n);}
+    }
+    Ok(catalog)
+}
+fn pin_root(settings:&RuntimeSettings)->Result<PathBuf,String>{
+    let roots=pin_folders()?;
+    Ok(if settings.pinned_mode()==PinnedMode::DedicatedFolder{roots.dedicated}else{roots.user_start_menu})
+}
+pub fn pin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
+    let _apartment=Apartment::new()?;
+    let root=pin_root(settings)?;fs::create_dir_all(&root).map_err(|e|e.to_string())?;
+    let mut name:String=n.name().chars().map(|c|if c.is_control()||"<>:\"/\\|?*".contains(c){'_'}else{c}).take(80).collect();
+    name=name.trim_matches([' ','.']).to_owned();if name.is_empty(){name="Application".into();}
+    let hash=programs_tree::fnv_wide(n.target(),programs_tree::FNV_HASH0);
+    let path=root.join(format!("{name} [{hash:08x}].lnk"));
+    if path.exists(){return Ok(());}
+    let source=Path::new(n.target());
+    // Exact existing .lnk copy preserves arguments, working directory and icon.
+    if source.is_file()&&source.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){
+        fs::copy(source,&path).map_err(|e|e.to_string())?;return Ok(());
+    }
+    let item=parse(n.target())?;
+    let pidl=result(unsafe{SHGetIDListFromObject(&item)})?;
+    let result=(||{
+        let link:IShellLinkW=result(unsafe{CoCreateInstance(&ShellLink,None,CLSCTX_INPROC_SERVER)})?;
+        result(unsafe{link.SetIDList(pidl)})?;
+        let persist:IPersistFile=result(link.cast())?;
+        let filename=wide(&path.to_string_lossy());
+        result(unsafe{persist.Save(PCWSTR(filename.as_ptr()),true)})
+    })();
+    unsafe{CoTaskMemFree(Some(pidl.cast()))};result
+}
+pub fn unpin(n:&Node,settings:&RuntimeSettings)->Result<(),String>{
+    let root=pin_root(settings)?.canonicalize().map_err(|e|e.to_string())?;
+    let target=PathBuf::from(n.target());
+    let canonical=target.canonicalize().map_err(|e|e.to_string())?;
+    if canonical.parent()!=Some(root.as_path())||!canonical.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")||e.eq_ignore_ascii_case("url")){
+        return Err("只能取消固定目录中的快捷方式；不会删除应用本体或公共目录".into());
+    }
+    fs::remove_file(target).map_err(|e|e.to_string())
+}
+pub fn open_location(target:&str)->Result<(),String>{
+    let path=Path::new(target);
+    if let Some(parent)=path.parent().filter(|p|p.is_dir()){platform::launch(&parent.to_string_lossy(),false)}
+    else{Err("该 Shell 项目没有可直接打开的文件位置".into())}
+}
+
+#[derive(Clone,Debug)]
+pub struct JumpEntry {pub label:String,pub target:String,pub arguments:Option<String>}
+pub fn jumps(id:String,max:u32)->Result<Vec<(String,Vec<JumpEntry>)>,String>{
+    let _apartment=Apartment::new()?;
+    if id.is_empty(){return Err("该应用没有可用的应用模型 ID".into());}
+    let lists:IApplicationDocumentLists=result(unsafe{CoCreateInstance(&ApplicationDocumentLists,None,CLSCTX_INPROC_SERVER)})?;
+    let id=wide(&id);result(unsafe{lists.SetAppID(PCWSTR(id.as_ptr()))})?;
+    let mut groups=Vec::new();
+    for (kind,label) in [(ADLT_RECENT,"最近"),(ADLT_FREQUENT,"常用")]{
+        let Ok(array):windows::core::Result<IObjectArray>=(unsafe{lists.GetList(kind,max.clamp(1,40))}) else{continue;};
+        let count=result(unsafe{array.GetCount()})?;
+        let mut rows=Vec::new();
+        for i in 0..count{
+            if let Ok(item) = unsafe{array.GetAt::<IShellItem>(i)}{
+                if let (Some(label),Some(target))=(display(&item,SIGDN_NORMALDISPLAY),display(&item,SIGDN_DESKTOPABSOLUTEPARSING)){
+                    rows.push(JumpEntry{label,target,arguments:None});
+                }
+            }else if let Ok(link)=unsafe{array.GetAt::<IShellLinkW>(i)}{
+                let mut path=[0u16;4096];let mut args=[0u16;4096];
+                if unsafe{link.GetPath(&mut path,ptr::null_mut(),0)}.is_ok(){
+                    let target=String::from_utf16_lossy(&path[..path.iter().position(|&c|c==0).unwrap_or(path.len())]);
+                    let _=unsafe{link.GetArguments(&mut args)};
+                    let args=String::from_utf16_lossy(&args[..args.iter().position(|&c|c==0).unwrap_or(args.len())]);
+                    if !target.is_empty(){let label=Path::new(&target).file_name().map(|n|n.to_string_lossy().into_owned()).unwrap_or_else(||target.clone());rows.push(JumpEntry{label,target,arguments:Some(args)});}
+                }
+            }
+        }
+        if !rows.is_empty(){groups.push((label.into(),rows));}
+    }
+    Ok(groups)
+}
+pub fn search_entry(n:&Node)->Entry{Entry{name:n.name().into(),target:n.target().into(),kind:Kind::App,icon:n.icon.clone()}}
+
+pub fn run_dialog()->Result<(),String>{
+    let _apartment=Apartment::new()?;
+    let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
+    result(unsafe{shell.FileRun()})
+}
+pub fn execute_command(command:&str)->Result<(),String>{
+    let command=command.trim();
+    if command.is_empty(){return Err("自定义命令为空".into());}
+    let (target,args)=if let Some(rest)=command.strip_prefix('"'){
+        let (target,args)=rest.split_once('"').ok_or("自定义命令引号没有闭合")?;
+        (target,args.trim())
+    }else if Path::new(command).exists(){(command,"")}
+    else{let end=command.find(char::is_whitespace).unwrap_or(command.len());(&command[..end],command[end..].trim())};
+    platform::launch_args(target,(!args.is_empty()).then_some(args),false)
+}
+pub fn execute_power(power:ruststart::openshell::commands::PowerCommand)->Result<(),String>{
+    use ruststart::openshell::commands::PowerCommand::*;
+    match power{
+        Lock=>platform::Power::Lock.execute(),Sleep=>platform::Power::Sleep.execute(),
+        LogOff=>platform::Power::SignOut.execute(),Restart=>platform::Power::Restart.execute(),
+        Shutdown=>platform::Power::Shutdown.execute(),Hibernate=>platform::hibernate(),
+        SwitchUser|Disconnect=>platform::launch("tsdiscon.exe",false),
+        RestartNoUpdate|ShutdownNoUpdate=>Err("Windows 11 当前没有经过验证的跳过更新关机接口；不会替换为普通关机".into()),
+        MonitorOff=>Err("显示器电源控制尚未通过实机验证，暂不发送系统广播".into()),
+        ShutdownDialog=>Err("请选择具体电源操作".into()),
+    }
+}
+pub fn search_uri(query:&str)->String{
+    let mut uri=String::from("search-ms:query=");
+    for b in query.as_bytes(){
+        if b.is_ascii_alphanumeric()||b"-._~".contains(b){uri.push(char::from(*b));}
+        else{use std::fmt::Write;let _=write!(uri,"%{b:02X}");}
+    }
+    uri
+}
+pub fn indexed_search(query:String,cancel:std::sync::Arc<std::sync::atomic::AtomicU64>,request:u64)->Result<Vec<Entry>,String>{
+    use std::sync::atomic::Ordering;
+    let _apartment=Apartment::new()?;
+    let folder=parse(&search_uri(&query))?;
+    let e:IEnumShellItems=result(unsafe{folder.BindToHandler(None,&BHID_EnumItems)})?;
+    let mut out=Vec::new();
+    while out.len()<80 && cancel.load(Ordering::Acquire)==request{
+        let mut row=[None];let mut count=0;
+        result(unsafe{e.Next(&mut row,Some(&mut count))})?;
+        if count==0{break;}
+        if let Some(item)=row[0].take(){
+            if let (Some(name),Some(target))=(display(&item,SIGDN_NORMALDISPLAY),display(&item,SIGDN_DESKTOPABSOLUTEPARSING)){
+                out.push(Entry::new(name,target,Kind::File));
+            }
+        }
+    }
+    Ok(out)
+}

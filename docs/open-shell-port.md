@@ -25,17 +25,17 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | Open-Shell 源文件 | 对应工作 | 当前状态 |
 |---|---|---|
 | Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
-| StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据与核心解析实现；实际 GPUI 布局、翻译、命令路由和配置编辑待完成 |
-| StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；行为尚未移植 |
-| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、顺序核心已实现；Shell 枚举、GPUI 树交互、持久化待完成 |
-| StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录选择与 MRU 核心已实现；其余待移植 |
-| StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 待移植；不将旧实验 AppsFolder 枚举视为等效 |
-| StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 待移植；不以旧的有限目录扫描代替 |
-| StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 待移植 |
-| StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | 待移植 |
-| StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 待移植 |
-| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 重新实现，待移植 |
-| StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 待移植 |
+| StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；原始弹出子菜单、所有控制标志、布局编辑器待完成 |
+| StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；策略锁定、依赖、备份导入导出、完整选项行为待完成 |
+| StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新应用、完整树交互与排序选项待完成 |
+| StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认已接入；MFU、全部生命周期、键盘导航、策略及原行为待补齐 |
+| StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；实时刷新、新安装、完整打包应用及身份匹配待完成 |
+| StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、控制面板枚举、现代设置子集、Windows Search URI 路径与取消机制已接入；内联索引结果需验证，原始查询和完整现代设置未移植 |
+| StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 公共 IApplicationDocumentLists 查询最近/常用、执行；固定、任务、自定义分组及编辑待移植 |
+| StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序；跨进程 OLE 拖放、复制/移动及展开待移植 |
+| StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、常见电源命令；Shell 完整菜单及部分特殊命令待完成 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口，初步菜单布局及透明度；完整皮肤、DPI、动画、声音及尺寸适配待移植 |
+| StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc；完整导航、屏幕阅读器、触摸待移植 |
 | StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 旧实验钩子仅作为技术候选，不宣称等效；需逐项迁移验证 |
 | StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮输入待实现；外观替换和任务栏更改不做 |
 | StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 待移植；不改 Explorer 进程或 Arke 的默认行为 |
@@ -57,10 +57,16 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 - menu_history.rs：原始固定模式、固定目录选择、40 项 MRU、APP: 身份及删除/清空。
 - 测试随模块编入 cargo test --lib，输入为原始默认配置及边界用例。
 
-尚未把旧 GPUI 实验 UI 接到新核心：它仍然是旧预览，而不是完整的新菜单。
-新 UI 必须消费该真实菜单模型并实现 Open-Shell 对应交互，不另造精简的业务状态。
+本轮替换旧 GPUI 实验 UI，接到上述真实菜单模型：
+- commands.rs：原始 58 条命令的分派、系统命令与不支持项。
+- runtime_settings.rs：源声明类型及默认值、配置覆盖、菜单配置和固定顺序。
+- search_match.rs：Open-Shell 单词/词内匹配和核心测试。
+- shell_port.rs：Shell 已知文件夹、应用目录、Shell Link、控制面板及公共跳转列表接口。
+- ui.rs：独立 GPUI 开始菜单、实际菜单项、多栏/分层导航、右键及拖放、异步加载和查询取消。
+
+这些是开发代码，不是验收结论。Windows 编译和完整桌面回归必须独立确认。
 固定目录默认隔离到 RustStart 自己的配置存储，不修改已存在的 Open-Shell 目录；
-实际 Shell link 创建、原生菜单导入与备份均需后续验证。原始默认固定行为并非“任选前 12 个应用”。
+实际 Shell link 创建已接入；原生菜单导入与备份仍需实现，真实桌面未验收。原始默认固定行为并非“任选前 12 个应用”。
 
 ## 进入可发布状态的验收条件
 

@@ -4,7 +4,7 @@
 
 **开发状态：按 Open-Shell v4.4.198 源码重新移植，尚未完成。**
 
-重写分支的真实源码对应、功能验收与实现进度见 [Open-Shell 源码移植基线](docs/open-shell-port.md)。下方记录旧版 0.1.0 的实验功能，不代表新移植完成。保留该预览用于回退，不再以其作为正式替代版本。
+重写分支的真实源码对应、功能验收与实现进度见 [Open-Shell 源码移植基线](docs/open-shell-port.md)。当前分支已有新 GPUI 菜单及真实 Shell 适配，仍在对照功能与验证；下方旧版 0.1.0 仅是回退记录，不代表新移植完成。
 
 ## 旧实验版本记录（不是新移植实现）
 
@@ -36,7 +36,7 @@ cargo run
 .\ruststart.exe --replace-start
 ```
 
-“退出接管”关闭应用并同步禁用钩子；若窗口无法重新打开，可通过任务管理器结束 RustStart，或运行 `Stop-Process -Name ruststart`。没有系统注册表或任务栏改动需要恢复。
+“退出”关闭应用并同步禁用钩子；若窗口无法重新打开，可通过任务管理器结束 RustStart，或运行 `Stop-Process -Name ruststart`。没有系统注册表或任务栏改动需要恢复。
 
 [输入接管与回归验证](docs/start-integration.md)
 

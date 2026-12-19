@@ -5,3 +5,6 @@ pub mod custom_menu;
 pub mod catalog;
 pub mod programs_tree;
 pub mod menu_history;
+pub mod commands;
+pub mod runtime_settings;
+pub mod search_match;

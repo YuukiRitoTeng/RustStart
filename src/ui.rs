@@ -1,188 +1,519 @@
-use crate::platform::{self, Power};
-use crate::hooks::{self, HookEvent, HookSession};
-use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+//! GPUI Start menu driven by the migrated Open-Shell model. Native taskbar
+//! windows are never restyled or reparented.
+use crate::{hooks::{self,HookEvent,HookSession},platform,shell_port::{self,Catalog,Node,JumpEntry}};
+use gpui_kit::{component::input::{Input,InputEvent,InputState},prelude::*,*};
+use raw_window_handle::{HasWindowHandle,RawWindowHandle};
+use ruststart::{Entry,Kind};
+use ruststart::openshell::{
+    commands::{self,MenuAction,PowerCommand},custom_menu::{MenuItem,ItemKind,MenuStyle},
+    runtime_settings::{self,RuntimeSettings,SettingValue},search_match,
+};
+use std::{sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use windows::Win32::Foundation::HWND;
-use gpui_kit::{component::input::{Input, InputEvent, InputState}, prelude::*, *};
-use ruststart::{Entry, Kind, Preferences, load_preferences, save_preferences, search};
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Page { Pinned, All, Recent }
+#[derive(Clone)]
+enum Page {
+    Home, Programs, Apps, Recent, Folder(String,Vec<Node>), Commands(String,Vec<MenuItem>),
+    Settings, Jumps(String,Vec<(String,Vec<JumpEntry>)>),
+}
+impl Page {
+    fn title(&self)->String{match self{
+        Self::Home=>"开始".into(),Self::Programs=>"全部程序".into(),Self::Apps=>"全部应用".into(),
+        Self::Recent=>"最近使用".into(),Self::Folder(s,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),
+    }}
+}
+#[derive(Clone)]
+struct DragItem { node:Node, pinned:bool }
+struct DragLabel(String);
+impl Render for DragLabel {
+    fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{
+        div().px_3().py_2().rounded_md().bg(rgb(0x31535d)).text_color(rgb(0xf2fbfa)).child(self.0.clone())
+    }
+}
 struct Menu {
-    query: Entity<InputState>,
-    catalog: Vec<Entry>,
-    files: Vec<Entry>,
-    prefs: Preferences,
-    page: Page,
-    loading: bool,
-    indexing: bool,
-    warning: Option<String>,
-    error: Option<String>,
-    can_save: bool,
-    power: Option<Power>,
-    hook: Option<HookSession>,
-    hook_status: Option<String>,
-    _subscriptions: Vec<Subscription>,
+    search:Entity<InputState>,
+    settings:RuntimeSettings,
+    save_allowed:bool,
+    catalog:Catalog,
+    page:Page,
+    navigation:Vec<Page>,
+    context:Option<(Node,bool)>,
+    confirmation:Option<PowerCommand>,
+    indexed:Vec<Entry>,
+    search_warning:Option<String>,
+    search_ticket:Arc<AtomicU64>,
+    folder_ticket:u64,
+    catalog_ticket:u64,
+    last_refresh:Option<Instant>,
+    loading:bool,
+    searching:bool,
+    selected:usize,
+    error:Option<String>,
+    hook:Option<HookSession>,
+    hook_status:Option<String>,
+    subscriptions:Vec<Subscription>,
+}
+fn control(id:impl Into<SharedString>,label:impl Into<SharedString>,active:bool,click:impl Fn(&ClickEvent,&mut Window,&mut App)+'static)->impl IntoElement{
+    let label:SharedString=label.into();
+    div().id(id).px_3().py_2().rounded_md().cursor_pointer()
+        .bg(rgba(if active{0x426d76cc}else{0x283c4966}))
+        .hover(|s|s.bg(rgba(0x426d7699))).child(label).on_click(click)
+}
+fn icon(node:&Node,size:f32)->AnyElement{
+    if let Some(path)=&node.icon {return img(path.clone()).size(px(size)).into_any_element();}
+    div().size(px(size)).rounded_md().bg(rgba(0x52727b99)).flex().items_center().justify_center()
+        .child(if node.folder(){"▰".into()}else{node.name().chars().next().unwrap_or('?').to_string()}).into_any_element()
+}
+fn power_label(p:PowerCommand)->&'static str{
+    use PowerCommand::*;
+    match p{Lock=>"锁定",Sleep=>"睡眠",Hibernate=>"休眠",LogOff=>"注销",Restart=>"重启",Shutdown=>"关机",
+        RestartNoUpdate=>"重启（不安装更新）",ShutdownNoUpdate=>"关机（不安装更新）",SwitchUser=>"切换用户",Disconnect=>"断开连接",MonitorOff=>"关闭显示器",ShutdownDialog=>"电源"}
 }
 
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>, selected: bool, f: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static) -> impl IntoElement {
-    let id: SharedString = id.into();
-    let label: SharedString = label.into();
-    div().id(id).flex_none().px_3().py_2().rounded_md().cursor_pointer()
-        .bg(rgb(if selected { 0x34566b } else { 0x293743 }))
-        .hover(|e| e.bg(rgb(0x3b5365))).child(label).on_click(f)
-}
-fn app_icon(entry: &Entry) -> AnyElement {
-    if let Some(path) = &entry.icon { return img(path.clone()).size(px(42.)).into_any_element(); }
-    let ch = match entry.kind { Kind::App => entry.name.chars().next().unwrap_or('?').to_string(), Kind::Setting => "⚙".into(), Kind::File => "▤".into() };
-    div().size(px(42.)).rounded_lg().bg(rgb(0x3b596b)).flex().items_center().justify_center().text_xl().child(ch).into_any_element()
-}
-
-impl Menu {
-    fn new(window: &mut Window, cx: &mut Context<Self>, replace_start: bool) -> Self {
-        let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、文件和设置"));
-        let subscription = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| {
-            match event {
-                InputEvent::Change => { this.error = None; cx.notify(); }
-                InputEvent::PressEnter { .. } => {
-                    let q = this.query.read(cx).value().to_string();
-                    if !q.trim().is_empty() {
-                        if let Some(entry) = this.results(&q).first().cloned() { this.open(&entry.target, false, cx); }
+impl Menu{
+    fn new(window:&mut Window,cx:&mut Context<Self>,replace:bool)->Self{
+        let search=cx.new(|cx|InputState::new(window,cx).placeholder("搜索程序、文件或设置"));
+        let sub=cx.subscribe_in(&search,window,|this,_,event:&InputEvent,_,cx|{
+            match event{
+                InputEvent::Change=>{this.selected=0;this.context=None;this.start_search(cx);}
+                InputEvent::PressEnter{..}=>{
+                    let query=this.search.read(cx).value().to_string();
+                    if !query.trim().is_empty(){
+                        if let Some(entry)=this.results(cx).get(this.selected).cloned(){this.launch(&entry.target,None,false,cx);}
                     }
                 }
-                _ => {}
+                _=>{}
             }
         });
-        let (prefs, error, can_save) = match load_preferences() { Ok(p) => (p, None, true), Err(e) => (Preferences::default(), Some(format!("无法读取配置（原文件未修改）：{e}")), false) };
-        let app_task = cx.background_spawn(async { platform::discover() });
-        cx.spawn(async move |this, cx| {
-            let (entries, warning) = app_task.await;
-            let _ = this.update(cx, |this, cx| {
-                let seed = !this.prefs.initialized && !entries.is_empty();
-                this.prefs.seed(&entries);
-                this.catalog = entries;
-                this.warning = warning;
-                this.loading = false;
-                if seed { this.persist(); }
-                cx.notify();
-            });
-        }).detach();
-        let file_task = cx.background_spawn(async { platform::discover_files() });
-        cx.spawn(async move |this, cx| {
-            let files = file_task.await;
-            let _ = this.update(cx, |this,cx| { this.files=files; this.indexing=false; cx.notify(); });
-        }).detach();
-        // Start only after the GPUI native window is available. A plain launch is still a preview.
-        let (hook, hook_status) = if replace_start {
-            let hwnd = HasWindowHandle::window_handle(&*window).ok().and_then(|handle| match handle.as_raw() {
-                RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
-                _ => None,
-            });
-            match hwnd.ok_or_else(|| "无法取得 RustStart 窗口句柄；保留原生开始菜单".to_string()).and_then(HookSession::start) {
-                Ok((session, events)) => {
-                    cx.spawn_in(window, async move |this, cx| {
-                        while let Ok(event) = events.recv().await {
-                            if this.update_in(cx, |menu, window, cx| menu.on_hook_event(event, window, cx)).is_err() { break; }
+        let (settings,save_allowed,error)=match runtime_settings::load(){
+            Ok(s)=>(s,true,None),Err(e)=>(RuntimeSettings::default(),false,Some(format!("设置读取失败，保留原文件：{e}"))),
+        };
+        let (hook,hook_status)=if replace{
+            let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
+            match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(HookSession::start){
+                Ok((session,events))=>{
+                    cx.spawn_in(window,async move|this,cx|{
+                        while let Ok(event)=events.recv().await{
+                            if this.update_in(cx,|this,window,cx|this.on_hook(event,window,cx)).is_err(){break;}
                         }
                     }).detach();
-                    (Some(session), Some("正在初始化开始菜单接管…".into()))
+                    (Some(session),Some("正在初始化开始菜单接管".into()))
                 }
-                Err(e) => (None, Some(e)),
+                Err(e)=>(None,Some(e))
             }
-        } else { (None, None) };
-        Self { query, catalog: Vec::new(), files: Vec::new(), prefs, page: Page::Pinned, loading: true, indexing: true, warning: None, error, can_save, power: None, hook, hook_status, _subscriptions: vec![subscription] }
+        }else{(None,None)};
+        let mut this=Self{search,settings,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),
+            context:None,confirmation:None,indexed:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error,hook,hook_status,subscriptions:vec![sub]};
+        this.refresh(cx);this
     }
-    fn on_hook_event(&mut self, event: HookEvent, window: &mut Window, cx: &mut Context<Self>) {
-        match event {
-            HookEvent::Ready => self.hook_status=Some("测试接管已启用 · 退出即可恢复".into()),
-            HookEvent::Failed(message) => { self.hook_status=Some(message); self.hook.take(); }
-            HookEvent::Warning(message) => self.hook_status=Some(message),
-            HookEvent::Dismiss => { if let Some(hook)=&self.hook { hook.dismiss(); } self.power=None; }
-            HookEvent::Toggle(anchor) => {
-                if let Some(hook)=self.hook.as_ref().filter(|h| h.active()) {
-                    if hooks::toggle_own_window(hook.hwnd(), anchor) {
-                        self.page=Page::Pinned;
-                        self.power=None;
-                        // GPUI retains the native window identity and search focus.
+    fn on_hook(&mut self,event:HookEvent,window:&mut Window,cx:&mut Context<Self>){
+        match event{
+            HookEvent::Ready=>{self.hook_status=None;if let Some(h)=&self.hook{h.dismiss();}}
+            HookEvent::Failed(e)=>{self.hook_status=Some(e);self.hook.take();}
+            HookEvent::Warning(e)=>self.hook_status=Some(e),
+            HookEvent::Dismiss=>{self.context=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
+            HookEvent::Toggle(anchor)=>{
+                if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
+                    if hooks::toggle_own_window(h.hwnd(),anchor){
+                        self.page=Page::Home;self.navigation.clear();self.context=None;self.confirmation=None;
+                        self.search.update(cx,|state,cx|{state.set_value("",window,cx);state.focus(window,cx);});
                         window.activate_window();
-                        self.query.update(cx, |state,cx| { state.set_value("",window,cx); state.focus(window,cx); });
+                        if !self.loading && self.last_refresh.is_none_or(|t|t.elapsed()>Duration::from_secs(30)){self.refresh(cx);}
                     }
                 }
             }
         }
         cx.notify();
     }
-    fn persist(&mut self) {
-        if self.can_save { if let Err(e) = save_preferences(&self.prefs) { self.error = Some(format!("无法保存配置：{e}")); } }
+    fn persist(&mut self){
+        if self.save_allowed{if let Err(e)=runtime_settings::save(&self.settings){self.error=Some(e.to_string());}}
     }
-    fn open(&mut self, target: &str, admin: bool, cx: &mut Context<Self>) {
-        match platform::launch(target, admin) { Ok(()) => { self.prefs.record_launch(target); self.error = None; self.persist(); if let Some(hook)=&self.hook { hook.dismiss(); } }, Err(e) => self.error=Some(e) }; cx.notify();
+    fn refresh(&mut self,cx:&mut Context<Self>){
+        // Each request has a generation; an older result never overwrites a newer configuration.
+        self.catalog_ticket=self.catalog_ticket.wrapping_add(1);let ticket=self.catalog_ticket;let settings=self.settings.clone();
+        self.loading=true;self.last_refresh=Some(Instant::now());
+        let task=cx.background_spawn(async move{shell_port::discover(settings)});
+        cx.spawn(async move|this,cx|{
+            let value=task.await;
+            let _=this.update(cx,|this,cx|{
+                if this.catalog_ticket!=ticket{return;}
+                this.loading=false;
+                match value{Ok(catalog)=>this.catalog=catalog,Err(e)=>this.error=Some(e)}
+                cx.notify();
+            });
+        }).detach();cx.notify();
     }
-    fn results(&self, q: &str) -> Vec<Entry> {
-        let mut results: Vec<Entry> = search(&self.catalog, q).into_iter().take(100).cloned().collect();
-        results.extend(search(&self.files,q).into_iter().take(100).cloned()); results
+    fn start_search(&mut self,cx:&mut Context<Self>){
+        let query=self.search.read(cx).value().to_string();
+        let ticket=self.search_ticket.fetch_add(1,Ordering::AcqRel)+1;
+        self.indexed.clear();self.search_warning=None;self.searching=false;
+        if query.trim().is_empty()||!self.settings.boolean("SearchFiles",true){cx.notify();return;}
+        self.searching=true;
+        let cancel=self.search_ticket.clone();
+        let task=cx.background_spawn(async move{
+            std::thread::sleep(std::time::Duration::from_millis(180));
+            if cancel.load(Ordering::Acquire)!=ticket {return Ok(Vec::new());}
+            shell_port::indexed_search(query,cancel,ticket)
+        });
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                if this.search_ticket.load(Ordering::Acquire)!=ticket{return;}
+                this.searching=false;
+                match result{Ok(items)=>this.indexed=items,Err(e)=>this.search_warning=Some(format!("Windows Search 暂不可用：{e}"))}
+                cx.notify();
+            });
+        }).detach();cx.notify();
     }
-    fn tile(&self, entry: &Entry, pos: usize, cx: &mut Context<Self>) -> AnyElement {
-        let target = entry.target.clone(); let pin_id = target.clone(); let left_id = target.clone(); let right_id = target.clone(); let admin_id = target.clone();
-        let pinned = self.prefs.pinned.contains(&target);
-        let is_app = entry.kind == Kind::App;
-        let label = entry.name.clone();
-        let icon = app_icon(entry);
-        let tile = div().w(px(132.)).min_h(px(114.)).rounded_lg().bg(rgba(0x293a46c9)).p_2().flex().flex_col().gap_1()
-            .child(div().id(SharedString::from(format!("launch-{pos}"))).flex().flex_col().items_center().justify_center().gap_2().w_full().h(px(82.)).rounded_md().cursor_pointer().hover(|e| e.bg(rgb(0x344c5c))).child(icon).child(div().text_sm().max_w_full().overflow_hidden().child(label)).on_click(cx.listener(move |this, _, _, cx| this.open(&target, false,cx))))
-            .child(div().flex().items_center().justify_between().gap_1()
-                .child(button(format!("pin-{pos}"), if pinned { "取消固定" } else { "固定" }, pinned, cx.listener(move |this: &mut Menu, _, _, cx| {this.prefs.toggle_pin(&pin_id);this.persist();cx.notify();})))
-                .when(self.page == Page::Pinned && pinned, |e| e.child(div().flex().gap_1()
-                    .child(div().id(SharedString::from(format!("left-{pos}"))).cursor_pointer().child("←").on_click(cx.listener(move |this: &mut Menu,_,_,cx| {this.prefs.move_pin(&left_id,-1);this.persist();cx.notify();})))
-                    .child(div().id(SharedString::from(format!("right-{pos}"))).cursor_pointer().child("→").on_click(cx.listener(move |this: &mut Menu,_,_,cx| {this.prefs.move_pin(&right_id,1);this.persist();cx.notify();}))))));
-        tile.when(is_app, |e| e.child(div().id(SharedString::from(format!("admin-{pos}"))).text_xs().text_color(rgb(0x9db6c9)).cursor_pointer().child("以管理员身份运行").on_click(cx.listener(move |this: &mut Menu,_,_,cx| this.open(&admin_id,true,cx))))).into_any_element()
+    fn results(&self,cx:&App)->Vec<Entry>{
+        let query=self.search.read(cx).value().to_string();
+        let mut output=Vec::new();
+        if self.settings.boolean("SearchPrograms",true){
+            let mut nodes:Vec<_>=self.catalog.search.iter().filter(|n|{
+                (!n.item.primary.is_modern||self.settings.boolean("SearchMetroApps",true))
+                && search_match::matches(query.trim(),n.name(),self.settings.boolean("SearchSubWord",true))
+            }).collect();
+            let lower=query.to_lowercase();
+            nodes.sort_by_key(|n|{let name=n.name().to_lowercase();(if name==lower{0}else if name.starts_with(&lower){1}else{2},name)});
+            output.extend(nodes.into_iter().take(100).map(shell_port::search_entry));
+        }
+        // Control Panel search uses the actual Shell catalog. The separately
+        // configurable modern Settings subset is not a substitute for it.
+        for node in &self.catalog.settings {
+            if search_match::matches(query.trim(),node.name(),true) {
+                output.push(Entry{name:node.name().into(),target:node.target().into(),kind:Kind::Setting,icon:node.icon.clone()});
+            }
+        }
+        if self.settings.boolean("SearchMetroSettings",true) {
+            for row in ruststart::openshell::catalog::standard_commands() {
+                let label=commands::command_label(&row.command);
+                if search_match::matches(query.trim(),label,true) {
+                    let item=MenuItem{name:row.command.clone(),kind:ItemKind::Command,command:Some(row.command.clone()),standard:Some(row),link:None,label:None,tip:None,icon:None,flags:Vec::new(),children:Vec::new()};
+                    if let MenuAction::Shell(target)=commands::resolve(&item){
+                        if target.starts_with("ms-settings:"){output.push(Entry::new(label,target,Kind::Setting));}
+                    }
+                }
+            }
+        }
+        output.extend(self.indexed.iter().cloned());
+        output
+    }
+    fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
+        self.folder_ticket=self.folder_ticket.wrapping_add(1);
+        self.navigation.push(self.page.clone());self.page=page;self.context=None;self.confirmation=None;self.selected=0;cx.notify();
+    }
+    fn back(&mut self,cx:&mut Context<Self>){
+        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.context=None;self.confirmation=None;cx.notify();
+    }
+    fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
+        match platform::launch_args(target,args,admin){
+            Ok(())=>{
+                if self.settings.integer("RecentPrograms",1)==1{
+                    let appid=self.catalog.search.iter().find(|n|n.target().eq_ignore_ascii_case(target)&&n.item.primary.is_modern).and_then(|n|n.appid.clone());
+                    if let Some(id)=appid{self.settings.recent.record_appid(&id);}else{self.settings.recent.record(target);}
+                    self.persist();
+                }
+                self.error=None;self.context=None;
+                if let Some(h)=&self.hook{h.dismiss();}
+            }
+            Err(e)=>self.error=Some(e),
+        }
+        cx.notify();
+    }
+    fn load_folder(&mut self,title:String,roots:Vec<String>,cx:&mut Context<Self>){
+        self.navigate(Page::Folder(title.clone(),Vec::new()),cx);
+        let ticket=self.folder_ticket;let settings=self.settings.clone();
+        let task=cx.background_spawn(async move{shell_port::children(roots,settings)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                if this.folder_ticket!=ticket{return;}
+                match result{Ok(rows)=>this.page=Page::Folder(title,rows),Err(e)=>this.error=Some(e)}
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn node_click(&mut self,node:&Node,cx:&mut Context<Self>){
+        if node.folder(){self.load_folder(node.name().into(),node.roots(),cx)}else{self.launch(node.target(),None,false,cx)}
+    }
+    fn command(&mut self,item:MenuItem,window:&mut Window,cx:&mut Context<Self>){
+        let action=commands::resolve(&item);let label=commands::item_label(&item);
+        match action{
+            MenuAction::Programs=>self.navigate(Page::Programs,cx),
+            MenuAction::Apps=>self.navigate(Page::Apps,cx),
+            MenuAction::RecentPrograms=>self.navigate(Page::Recent,cx),
+            MenuAction::Settings=>self.navigate(Page::Settings,cx),
+            MenuAction::Search=>{self.search.update(cx,|state,cx|state.focus(window,cx));},
+            MenuAction::Submenu|MenuAction::Power(PowerCommand::ShutdownDialog)=>self.navigate(Page::Commands(label,item.children),cx),
+            MenuAction::Folder(names)=>{
+                let title=label.clone();let open=item.has_flag("NOEXPAND");
+                match shell_port::known_targets(&names){
+                    Ok(roots) if open=>{if let Some(target)=roots.first(){self.launch(target,None,false,cx);}},
+                    Ok(roots)=>self.load_folder(title,roots,cx),
+                    Err(e)=>self.error=Some(e),
+                }
+            }
+            MenuAction::Shell(target)=>self.launch(&target,None,false,cx),
+            MenuAction::Command(command)=>{
+                if let Err(e)=shell_port::execute_command(&command){self.error=Some(e);}else if let Some(h)=&self.hook{h.dismiss();}
+            }
+            MenuAction::RunDialog=>{
+                if let Err(e)=shell_port::run_dialog(){self.error=Some(e);}else if let Some(h)=&self.hook{h.dismiss();}
+            }
+            MenuAction::Power(power)=>self.confirmation=Some(power),
+            MenuAction::Unavailable(reason)=>self.error=Some(reason.into()),
+            MenuAction::Help=>self.launch("https://github.com/YuukiRitoTeng/RustStart/blob/rewrite/open-shell/docs/open-shell-port.md",None,false,cx),
+        }
+        cx.notify();
+    }
+    fn pin_change(&mut self,node:Node,pinned:bool,cx:&mut Context<Self>){
+        self.context=None;let settings=self.settings.clone();
+        let task=cx.background_spawn(async move{
+            if pinned{shell_port::unpin(&node,&settings)}else{shell_port::pin(&node,&settings)}
+        });
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{match result{Ok(())=>this.refresh(cx),Err(e)=>this.error=Some(e)}cx.notify();});
+        }).detach();
+    }
+    fn reorder(&mut self,source:&DragItem,target:u32,cx:&mut Context<Self>){
+        if !source.pinned{self.pin_change(source.node.clone(),false,cx);return;}
+        let mut order:Vec<_>=self.catalog.pinned.iter().map(|n|n.item.name_hash()).collect();
+        let hash=source.node.item.name_hash();
+        if hash==target{return;}
+        if let Some(from)=order.iter().position(|v|*v==hash){
+            let moved=order.remove(from);
+            let to=order.iter().position(|v|*v==target).unwrap_or(order.len());order.insert(to,moved);
+            self.settings.order.insert("pinned".into(),order);
+            self.persist();self.refresh(cx);
+        }
+    }
+    fn show_jumps(&mut self,n:Node,cx:&mut Context<Self>){
+        let Some(id)=n.appid.clone()else{self.error=Some("无法取得应用模型 ID".into());cx.notify();return;};
+        let title=format!("{} · 跳转列表",n.name());self.navigate(Page::Jumps(title.clone(),Vec::new()),cx);
+        let ticket=self.folder_ticket;let maximum=self.settings.integer("MaxJumplists",10).clamp(1,40)as u32;
+        let task=cx.background_spawn(async move{shell_port::jumps(id,maximum)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;let _=this.update(cx,|this,cx|{
+                if this.folder_ticket!=ticket{return;}
+                match result{Ok(groups)=>this.page=Page::Jumps(title,groups),Err(e)=>this.error=Some(e)}
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn recent(&self)->Vec<Node>{
+        if self.settings.integer("RecentPrograms",1)!=1{return Vec::new();}
+        let max=self.settings.integer("MaxRecentPrograms",10).unsigned_abs().min(40)as usize;
+        self.settings.recent.visible(max,|id|{
+            self.catalog.search.iter().find(|n|(n.target().eq_ignore_ascii_case(id)||id.strip_prefix("APP:").is_some_and(|appid|n.appid.as_ref().is_some_and(|a|a.eq_ignore_ascii_case(appid))))&&(!n.item.primary.is_modern||self.settings.boolean("RecentMetroApps",true))&&!self.catalog.pinned.iter().any(|p|p.target().eq_ignore_ascii_case(id))).cloned()
+        })
+    }
+    fn node_row(&self,node:&Node,pinned:bool,id:String,grid:bool,cx:&mut Context<Self>)->AnyElement{
+        let n=node.clone();let ctx_node=node.clone();
+        let folder=node.folder();
+        let mut row=div().id(SharedString::from(id)).rounded_lg().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
+            .on_click(cx.listener(move|this,_,_,cx|this.node_click(&n,cx)));
+        if grid{
+            row=row.w(px(102.)).h(px(88.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
+                .child(icon(node,34.)).child(div().max_w_full().text_sm().overflow_hidden().child(node.name().to_owned()));
+        }else{
+            row=row.w_full().h(px(40.)).px_2().flex().items_center().gap_3().child(icon(node,24.))
+                .child(div().flex_1().overflow_hidden().text_sm().child(node.name().to_owned()));
+            if folder{row=row.child("›");}
+        }
+        if self.settings.boolean("EnableContextMenu",true){
+            row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.context=Some((ctx_node.clone(),pinned));cx.notify();}));
+        }
+        if self.settings.boolean("EnableDragDrop",true){
+            let drag=DragItem{node:node.clone(),pinned};row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())));
+            if pinned {
+                let hash=node.item.name_hash();
+                row=row.on_drop(cx.listener(move|this,drag:&DragItem,_,cx|this.reorder(drag,hash,cx)));
+            }
+        }
+        row.into_any_element()
+    }
+    fn command_row(&self,item:&MenuItem,id:String,cx:&mut Context<Self>)->AnyElement{
+        match item.kind{
+            ItemKind::Separator=>return div().h(px(1.)).my_1().bg(rgba(0xc9d9e329)).into_any_element(),
+            ItemKind::ColumnPadding=>return div().h(px(5.)).into_any_element(),
+            ItemKind::ColumnBreak|ItemKind::Ignore=>return div().into_any_element(),
+            ItemKind::Command=>{}
+        }
+        if item.is_command("search_box"){return div().into_any_element();}
+        let label=commands::item_label(item);let item=item.clone();let submenu=!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_))&&!item.has_flag("NOEXPAND");
+        div().id(SharedString::from(id)).w_full().rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
+            .hover(|s|s.bg(rgba(0x47636a8c))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
+            .on_click(cx.listener(move|this,_,window,cx|this.command(item.clone(),window,cx))).into_any_element()
+    }
+    fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
+        match self.settings.set(key,value){Ok(())=>{self.persist();self.refresh(cx);},Err(e)=>self.error=Some(e)}
+        cx.notify();
+    }
+    fn settings_ui(&self,cx:&mut Context<Self>)->AnyElement{
+        let mut panel=div().flex().flex_col().gap_3().p_3().child(div().text_xl().child("菜单布局"));
+        let mut styles=div().flex().gap_2();
+        for (value,name,style) in [(0,"经典单列",MenuStyle::Classic1),(1,"经典双列",MenuStyle::Classic2),(2,"Windows 7 双列",MenuStyle::Win7)]{
+            styles=styles.child(control(format!("style-{value}"),name,self.settings.style()==style,cx.listener(move|this,_,_,cx|this.set("MenuStyle",SettingValue::Int(value),cx))));
+        }
+        panel=panel.child(styles).child(div().text_lg().child("固定项来源"));
+        panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
+            .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
+        for (key,label) in [("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("SearchPrograms","搜索程序"),("SearchFiles","搜索文件"),("SearchMetroSettings","搜索现代设置"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
+            let enabled=self.settings.boolean(key,true);
+            panel=panel.child(div().w_full().flex().items_center().justify_between().child(label)
+                .child(control(format!("setting-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
+        }
+        panel=panel.child(div().text_lg().child("最近使用")).child(div().flex().gap_2()
+            .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
+            .child(control("recent-on","最近启动",self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
+            .child(control("recent-clear","清空历史",false,cx.listener(|this,_,_,cx|{this.settings.recent.clear();this.persist();cx.notify();}))));
+        if self.settings.integer("RecentPrograms",1)==2{
+            panel=panel.child(div().text_sm().child("常用程序模式的 Windows UserAssist 适配尚未完成。"));
+        }
+        panel=panel.child(div().flex().gap_2().child(control("open-settings-file","打开配置文件",false,cx.listener(|this,_,_,cx|{
+            this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
+        }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
+            match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
+        }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
+            for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
+        }))));
+        panel.into_any_element()
     }
 }
 impl Render for Menu {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let query = self.query.read(cx).value().to_string();
-        let searching = !query.trim().is_empty();
-        let entries: Vec<Entry> = if searching { self.results(&query) } else { match self.page {
-            Page::Pinned => self.prefs.resolve(&self.prefs.pinned, &self.catalog).into_iter().cloned().chain(self.prefs.resolve(&self.prefs.pinned,&self.files).into_iter().cloned()).collect(),
-            Page::All => self.catalog.iter().filter(|e| e.kind == Kind::App).cloned().collect(),
-            Page::Recent => self.prefs.resolve(&self.prefs.recent,&self.catalog).into_iter().cloned().chain(self.prefs.resolve(&self.prefs.recent,&self.files).into_iter().cloned()).collect(),
-        }};
-        let heading = if searching { "搜索结果" } else { match self.page { Page::Pinned=>"已固定", Page::All=>"全部应用", Page::Recent=>"最近启动" } };
-        let user = std::env::var("USERNAME").unwrap_or_else(|_| "当前用户".into());
-        let tiles = entries.iter().enumerate().map(|(i,e)| self.tile(e,i,cx)).collect::<Vec<_>>();
-        let mut side = div().w(px(132.)).flex_none().flex().flex_col().gap_2().p_2();
-        for (page,label) in [(Page::Pinned,"已固定"),(Page::All,"全部应用"),(Page::Recent,"最近启动")] {
-            side = side.child(button(format!("nav-{label}"),label,!searching && self.page == page,cx.listener(move |this: &mut Menu,_,window,cx| { this.page=page; this.query.update(cx, |state,cx| state.set_value("",window,cx));cx.notify(); })));
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let query=self.search.read(cx).value().to_string();let searching=!query.trim().is_empty();
+        let layout=self.settings.menu();
+        let mut body=div().id("menu-body").flex_1().min_h(px(0.)).overflow_y_scroll();
+        if searching{
+            let results=self.results(cx);
+            let mut list=div().flex().flex_col().gap_1().p_2();
+            for (index,entry) in results.iter().enumerate(){
+                let target=entry.target.clone();let name=entry.name.clone();let selected=index==self.selected;
+                let mut row=div().id(SharedString::from(format!("result-{index}"))).rounded_md().px_3().py_2().flex().items_center().gap_3().cursor_pointer()
+                    .bg(rgba(if selected{0x426d768c}else{0x00000000})).hover(|s|s.bg(rgba(0x47636a8c)));
+                if let Some(path)=&entry.icon{row=row.child(img(path.clone()).size(px(26.)));}
+                row=row.child(div().flex_1().text_sm().child(name)).child(div().text_xs().text_color(rgb(0xb6cbd2)).child(match entry.kind{Kind::App=>"应用",Kind::File=>"文件",Kind::Setting=>"设置"}))
+                    .on_click(cx.listener(move|this,_,_,cx|this.launch(&target,None,false,cx)));
+                list=list.child(row);
+            }
+            if self.searching{list=list.child("正在搜索 Windows 索引…");}
+            if let Some(warning)=&self.search_warning{list=list.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
+            if self.settings.boolean("SearchFiles",true){
+                let query=query.clone();list=list.child(control("full-search","在 Windows 搜索中查看全部结果",false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
+            }
+            if results.is_empty()&&!self.searching {list=list.child("没有匹配的应用或文件");}
+            body=body.child(list);
+        }else{
+            match &self.page{
+                Page::Home=>{
+                    let recent=if self.settings.integer("RecentPrograms",1)==0{Vec::new()}else{self.recent()};
+                    let mut left=div().flex().flex_col().flex_1().min_w(px(0.)).gap_3();
+                    left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("已固定")).child(control("all-apps","全部应用 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx)))));
+                    let mut pinned=div().id("pin-grid").w_full().min_h(px(88.)).flex().flex_wrap().gap_1();
+                    for (i,n) in self.catalog.pinned.iter().enumerate(){pinned=pinned.child(self.node_row(n,true,format!("pin-{i}"),true,cx));}
+                    if self.catalog.pinned.is_empty(){pinned=pinned.child(div().text_sm().text_color(rgb(0xb6cbd2)).p_3().child(if self.loading{"正在载入固定项…"}else{"在全部应用中右键固定，或拖入此处"}));}
+                    if self.settings.boolean("EnableDragDrop",true){pinned=pinned.on_drop(cx.listener(|this,drag:&DragItem,_,cx|{if !drag.pinned{this.pin_change(drag.node.clone(),false,cx);}}));}
+                    left=left.child(pinned);
+                    if !layout.no_implicit_recent&&!recent.is_empty(){
+                        left=left.child(div().text_lg().child("最近使用"));
+                        for (i,n) in recent.iter().enumerate(){left=left.child(self.node_row(n,false,format!("recent-{i}"),false,cx));}
+                    }
+                    let mut right=div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba(0x293c4455));
+                    let mut second=false;
+                    for (i,item) in layout.items.iter().enumerate(){
+                        if item.kind==ItemKind::ColumnBreak{second=true;continue;}
+                        if item.is_command("search_box"){continue;}
+                        let row=self.command_row(item,format!("root-{i}"),cx);
+                        if second&&layout.style!=MenuStyle::Classic1{right=right.child(row);}else{left=left.child(row);}
+                    }
+                    let mut columns=div().w_full().flex().gap_4().p_2().child(left);
+                    if layout.style!=MenuStyle::Classic1{columns=columns.child(right);}
+                    body=body.child(columns);
+                }
+                Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_)=>{
+                    let nodes=match &self.page{Page::Programs=>self.catalog.programs.clone(),Page::Apps=>self.catalog.apps.clone(),Page::Recent=>self.recent(),Page::Folder(_,nodes)=>nodes.clone(),_=>Vec::new()};
+                    let mut list=div().flex().flex_col().p_2().gap_1();
+                    for (i,n) in nodes.iter().enumerate(){list=list.child(self.node_row(n,false,format!("program-{i}"),false,cx));}
+                    if matches!(self.page,Page::Programs)&&self.settings.boolean("AllProgramsMetro",true){list=list.child(control("packaged-apps","应用 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx))));}
+                    if nodes.is_empty(){list=list.child(if self.loading{"正在加载…"}else{"没有项目"});}
+                    body=body.child(list);
+                }
+                Page::Commands(_,items)=>{body=body.child(div().flex().flex_col().p_2().children(items.iter().enumerate().map(|(i,item)|self.command_row(item,format!("submenu-{i}"),cx)).collect::<Vec<_>>()));}
+                Page::Settings=>{body=body.child(self.settings_ui(cx));}
+                Page::Jumps(_,groups)=>{
+                    let mut list=div().p_2().flex().flex_col().gap_2();
+                    if groups.is_empty(){list=list.child("没有可用的最近或常用文档");}
+                    for (group,items) in groups{
+                        list=list.child(div().text_lg().child(group.clone()));
+                        for (i,item) in items.iter().enumerate(){
+                            let target=item.target.clone();let args=item.arguments.clone();
+                            list=list.child(control(format!("jump-{group}-{i}"),item.label.clone(),false,cx.listener(move|this,_,_,cx|this.launch(&target,args.as_deref(),false,cx))));
+                        }
+                    }
+                    body=body.child(list);
+                }
+            }
         }
-        side=side.child(div().mt_auto().text_xs().text_color(rgb(0xa7b8c3)).child(if self.indexing { "正在索引文件…" } else { "文件索引已就绪" }));
-        let mut content=div().flex_1().min_w(px(0.)).h_full().flex().flex_col().gap_3().child(div().text_xl().child(heading)).child(div().text_sm().text_color(rgb(0x99b2c3)).child(format!("{} 项", entries.len())));
-        if self.loading { content=content.child("正在读取系统应用目录…"); }
-        else if entries.is_empty() { content=content.child(if searching { "没有找到匹配的项目" } else { "暂无项目，可以到全部应用中固定应用" }); }
-        content=content.child(div().id("app-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(div().flex().flex_wrap().gap_2().children(tiles)));
-        let mut shell=div().size_full().flex().flex_col().p_4().gap_3().bg(rgba(0x182731ec)).text_color(rgb(0xeaf2f7))
-            .child(div().flex().items_center().justify_between().child(div().text_xl().child("RustStart")).child(button("exit",if self.hook.is_some() { "退出接管" } else { "关闭" },false,cx.listener(|this: &mut Menu,_,_,cx| { this.hook.take(); cx.quit(); }))))
-            .child(Input::new(&self.query))
-            .child(div().flex_1().min_h(px(0.)).flex().gap_3().child(side).child(content));
-        if let Some(message) = self.hook_status.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xa7b8c3)).child(message.clone())); }
-        if let Some(message) = self.warning.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xfbbf7b)).child(message.clone())); }
-        if let Some(message) = self.error.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xfca5a5)).child(message.clone())); }
-        let mut footer = div().border_t_1().border_color(rgb(0x425565)).pt_3().flex().items_center().justify_between().child(div().child(user));
-        let powers = [Power::Lock,Power::Sleep,Power::SignOut,Power::Restart,Power::Shutdown];
-        let mut row = div().flex().gap_2();
-        for power in powers { row=row.child(button(format!("power-{}",power.label()),power.label(),self.power==Some(power),cx.listener(move |this: &mut Menu,_,_,cx| {this.power=Some(power);cx.notify();}))); }
-        footer=footer.child(row); shell=shell.child(footer);
-        if let Some(power) = self.power {
-            shell=shell.child(div().p_3().bg(rgb(0x4a342c)).rounded_md().flex().items_center().justify_between()
-                .child(format!("确认{}？",power.label())).child(div().flex().gap_2().child(button("cancel-power","取消",false,cx.listener(|this: &mut Menu,_,_,cx| {this.power=None;cx.notify();})))
-                .child(button("confirm-power","确认",true,cx.listener(move |this: &mut Menu,_,_,cx| {this.power=None; if let Err(e)=power.execute(){this.error=Some(e);} cx.notify(); })))));
+        let opacity=(self.settings.integer("GlassOpacity",50).clamp(20,100)*255/100)as u32;
+        let mut shell=div().size_full().flex().flex_col().gap_3().p_4().rounded_xl()
+            .bg(rgba(0x18293400|opacity)).text_color(rgb(0xeaf4f5))
+            .on_key_down(cx.listener(|this,event:&KeyDownEvent,_,cx|{
+                match event.keystroke.key.as_str(){
+                    "escape"=>{if this.context.take().is_none()&&this.confirmation.take().is_none(){if !matches!(this.page,Page::Home){this.back(cx);}else if let Some(h)=&this.hook{h.dismiss();}}cx.notify();}
+                    "up"=>{this.selected=this.selected.saturating_sub(1);cx.notify();}
+                    "down"=>{let count=this.results(cx).len();this.selected=(this.selected+1).min(count.saturating_sub(1));cx.notify();}
+                    _=>{}
+                }
+            }));
+        if !searching&&!matches!(self.page,Page::Home){
+            shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
-        shell
+        shell=shell.child(Input::new(&self.search)).child(body);
+        if let Some((node,pinned))=&self.context{
+            let mut actions=div().rounded_lg().p_3().bg(rgba(0x253d47ee)).flex().flex_col().gap_2().child(div().text_sm().child(node.name().to_owned()));
+            let n=node.clone();let pin=*pinned;
+            actions=actions.child(div().flex().flex_wrap().gap_2()
+                .child(control("context-pin",if pin{"取消固定"}else{"固定到开始菜单"},false,cx.listener(move|this,_,_,cx|this.pin_change(n.clone(),pin,cx))))
+                .child({let target=node.target().to_owned();control("context-admin","以管理员身份运行",false,cx.listener(move|this,_,_,cx|this.launch(&target,None,true,cx)))})
+                .child({let target=node.target().to_owned();control("context-location","打开文件位置",false,cx.listener(move|this,_,_,cx|{if let Err(e)=shell_port::open_location(&target){this.error=Some(e);}cx.notify();}))})
+                .child(control("context-close","关闭",false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
+            if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
+                let n=node.clone();actions=actions.child(control("context-jumps","跳转列表 ›",false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
+            }
+            shell=shell.child(actions);
+        }
+        if let Some(power)=self.confirmation{
+            shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()
+                .child(format!("确认{}？",power_label(power))).child(div().flex().gap_2()
+                    .child(control("cancel-power","取消",false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
+                    .child(control("confirm-power","确认",true,cx.listener(move|this,_,_,cx|{this.confirmation=None;if let Err(e)=shell_port::execute_power(power){this.error=Some(e);}cx.notify();})))));
+        }
+        if let Some(error)=&self.error{shell=shell.child(div().text_sm().text_color(rgb(0xffb6a5)).child(error.clone()));}
+        if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
+        let user=std::env::var("USERNAME").unwrap_or_else(|_|"当前用户".into());
+        shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between()
+            .child(div().flex().items_center().gap_2().child(div().size(px(32.)).rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(user.chars().next().unwrap_or('?').to_string())).child(user))
+            .child(div().flex().gap_2()
+                .child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx))))
+                .child(control("footer-power","电源",false,cx.listener(|this,_,_,cx|{
+                    let layout=this.settings.menu();
+                    let mut items=layout.items.into_iter().find(|i|i.is_command("shutdown_box")).map(|i|i.children).unwrap_or_default();
+                    if items.is_empty(){
+                        items=ruststart::openshell::catalog::standard_commands().iter().filter(|row|matches!(row.command.as_str(),"lock"|"sleep"|"hibernate"|"logoff"|"restart"|"shutdown"|"switch_user"|"disconnect"|"restart_noupdate"|"shutdown_noupdate"|"monitor_off")).map(|row|MenuItem{name:row.command.clone(),kind:ItemKind::Command,command:Some(row.command.clone()),standard:Some(row),link:None,label:None,tip:None,icon:None,flags:Vec::new(),children:Vec::new()}).collect();
+                    }
+                    this.navigate(Page::Commands("电源".into(),items),cx);
+                })))
+                .child(control("exit","退出",false,cx.listener(|this,_,_,cx|{this.hook.take();cx.quit();})))))
     }
 }
-pub fn run(replace_start: bool) {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
+pub fn run(replace:bool){
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move|cx|{
         gpui_kit::init(cx);
-        let mut options = WindowOptions { window_bounds: Some(WindowBounds::centered(None,size(px(850.),px(650.)),cx)), window_background: WindowBackgroundAppearance::Blurred, ..Default::default() };
-        if replace_start { options.kind = WindowKind::PopUp; options.titlebar = None; options.is_movable = false; }
-        gpui_kit::open_window(options, cx, move |window,cx| cx.new(|cx| Menu::new(window,cx,replace_start))).detach_and_log_err(cx);
+        let options=WindowOptions{window_bounds:Some(WindowBounds::centered(None,size(px(752.),px(640.)),cx)),
+            window_background:WindowBackgroundAppearance::Blurred,kind:WindowKind::PopUp,titlebar:None,is_movable:false,..Default::default()};
+        gpui_kit::open_window(options,cx,move|window,cx|cx.new(|cx|Menu::new(window,cx,replace))).detach_and_log_err(cx);
     });
 }

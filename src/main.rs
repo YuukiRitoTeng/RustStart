@@ -5,6 +5,8 @@ mod hooks;
 #[cfg(windows)]
 mod platform;
 #[cfg(windows)]
+mod shell_port;
+#[cfg(windows)]
 mod ui;
 
 #[cfg(windows)]

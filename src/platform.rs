@@ -141,3 +141,19 @@ impl Power {
         }
     }
 }
+
+pub(crate) fn icon_for_target(target:&str)->Option<PathBuf> {
+    let _apartment=Apartment::new().ok()?;
+    let item=Com::parse(target).ok()?;
+    icon(&item,target)
+}
+
+pub(crate) fn launch_args(target:&str,args:Option<&str>,admin:bool)->Result<(),String>{
+    if target.contains('\0')||args.is_some_and(|s|s.contains('\0')){return Err("无效的启动目标".into());}
+    let target=wide(target);let verb=wide(if admin{"runas"}else{"open"});let args=args.map(wide);
+    let rc=unsafe{ShellExecuteW(ptr::null_mut(),verb.as_ptr(),target.as_ptr(),args.as_ref().map_or(ptr::null(),|v|v.as_ptr()),ptr::null(),1)};
+    if rc<=32{Err(format!("Windows 无法打开该项目（代码 {rc}）"))}else{Ok(())}
+}
+pub(crate) fn hibernate()->Result<(),String>{
+    if unsafe{SetSuspendState(1,0,0)}!=0{Ok(())}else{Err("系统不支持休眠或当前电源策略不允许".into())}
+}

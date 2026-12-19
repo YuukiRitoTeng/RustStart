@@ -1,3 +1,5 @@
+pub mod trigger;
+
 use serde::{Deserialize, Serialize};
 use std::{collections::HashSet, fs, io, path::PathBuf};
 

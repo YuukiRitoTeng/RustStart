@@ -1,4 +1,7 @@
 use crate::platform::{self, Power};
+use crate::hooks::{self, HookEvent, HookSession};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use windows::Win32::Foundation::HWND;
 use gpui_kit::{component::input::{Input, InputEvent, InputState}, prelude::*, *};
 use ruststart::{Entry, Kind, Preferences, load_preferences, save_preferences, search};
 
@@ -16,6 +19,8 @@ struct Menu {
     error: Option<String>,
     can_save: bool,
     power: Option<Power>,
+    hook: Option<HookSession>,
+    hook_status: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -33,7 +38,7 @@ fn app_icon(entry: &Entry) -> AnyElement {
 }
 
 impl Menu {
-    fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    fn new(window: &mut Window, cx: &mut Context<Self>, replace_start: bool) -> Self {
         let query = cx.new(|cx| InputState::new(window, cx).placeholder("搜索应用、文件和设置"));
         let subscription = cx.subscribe_in(&query, window, |this, _, event: &InputEvent, _, cx| {
             match event {
@@ -66,13 +71,51 @@ impl Menu {
             let files = file_task.await;
             let _ = this.update(cx, |this,cx| { this.files=files; this.indexing=false; cx.notify(); });
         }).detach();
-        Self { query, catalog: Vec::new(), files: Vec::new(), prefs, page: Page::Pinned, loading: true, indexing: true, warning: None, error, can_save, power: None, _subscriptions: vec![subscription] }
+        // Start only after the GPUI native window is available. A plain launch is still a preview.
+        let (hook, hook_status) = if replace_start {
+            let hwnd = HasWindowHandle::window_handle(&*window).ok().and_then(|handle| match handle.as_raw() {
+                RawWindowHandle::Win32(handle) => Some(HWND(handle.hwnd.get() as *mut _)),
+                _ => None,
+            });
+            match hwnd.ok_or_else(|| "无法取得 RustStart 窗口句柄；保留原生开始菜单".to_string()).and_then(HookSession::start) {
+                Ok((session, events)) => {
+                    cx.spawn_in(window, async move |this, cx| {
+                        while let Ok(event) = events.recv().await {
+                            if this.update_in(cx, |menu, window, cx| menu.on_hook_event(event, window, cx)).is_err() { break; }
+                        }
+                    }).detach();
+                    (Some(session), Some("正在初始化开始菜单接管…".into()))
+                }
+                Err(e) => (None, Some(e)),
+            }
+        } else { (None, None) };
+        Self { query, catalog: Vec::new(), files: Vec::new(), prefs, page: Page::Pinned, loading: true, indexing: true, warning: None, error, can_save, power: None, hook, hook_status, _subscriptions: vec![subscription] }
+    }
+    fn on_hook_event(&mut self, event: HookEvent, window: &mut Window, cx: &mut Context<Self>) {
+        match event {
+            HookEvent::Ready => self.hook_status=Some("测试接管已启用 · 退出即可恢复".into()),
+            HookEvent::Failed(message) => { self.hook_status=Some(message); self.hook.take(); }
+            HookEvent::Warning(message) => self.hook_status=Some(message),
+            HookEvent::Dismiss => { if let Some(hook)=&self.hook { hook.dismiss(); } self.power=None; }
+            HookEvent::Toggle(anchor) => {
+                if let Some(hook)=self.hook.as_ref().filter(|h| h.active()) {
+                    if hooks::toggle_own_window(hook.hwnd(), anchor) {
+                        self.page=Page::Pinned;
+                        self.power=None;
+                        // GPUI retains the native window identity and search focus.
+                        window.activate_window();
+                        self.query.update(cx, |state,cx| { state.set_value("",window,cx); state.focus(window,cx); });
+                    }
+                }
+            }
+        }
+        cx.notify();
     }
     fn persist(&mut self) {
         if self.can_save { if let Err(e) = save_preferences(&self.prefs) { self.error = Some(format!("无法保存配置：{e}")); } }
     }
     fn open(&mut self, target: &str, admin: bool, cx: &mut Context<Self>) {
-        match platform::launch(target, admin) { Ok(()) => { self.prefs.record_launch(target); self.error = None; self.persist(); }, Err(e) => self.error=Some(e) }; cx.notify();
+        match platform::launch(target, admin) { Ok(()) => { self.prefs.record_launch(target); self.error = None; self.persist(); if let Some(hook)=&self.hook { hook.dismiss(); } }, Err(e) => self.error=Some(e) }; cx.notify();
     }
     fn results(&self, q: &str) -> Vec<Entry> {
         let mut results: Vec<Entry> = search(&self.catalog, q).into_iter().take(100).cloned().collect();
@@ -116,9 +159,10 @@ impl Render for Menu {
         else if entries.is_empty() { content=content.child(if searching { "没有找到匹配的项目" } else { "暂无项目，可以到全部应用中固定应用" }); }
         content=content.child(div().id("app-scroll").flex_1().min_h(px(0.)).overflow_y_scroll().child(div().flex().flex_wrap().gap_2().children(tiles)));
         let mut shell=div().size_full().flex().flex_col().p_4().gap_3().bg(rgba(0x182731ec)).text_color(rgb(0xeaf2f7))
-            .child(div().flex().items_center().justify_between().child(div().text_xl().child("RustStart")).child(button("exit","关闭",false,|_,_,cx| cx.quit())))
+            .child(div().flex().items_center().justify_between().child(div().text_xl().child("RustStart")).child(button("exit",if self.hook.is_some() { "退出接管" } else { "关闭" },false,cx.listener(|this: &mut Menu,_,_,cx| { this.hook.take(); cx.quit(); }))))
             .child(Input::new(&self.query))
             .child(div().flex_1().min_h(px(0.)).flex().gap_3().child(side).child(content));
+        if let Some(message) = self.hook_status.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xa7b8c3)).child(message.clone())); }
         if let Some(message) = self.warning.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xfbbf7b)).child(message.clone())); }
         if let Some(message) = self.error.as_ref() { shell=shell.child(div().text_sm().text_color(rgb(0xfca5a5)).child(message.clone())); }
         let mut footer = div().border_t_1().border_color(rgb(0x425565)).pt_3().flex().items_center().justify_between().child(div().child(user));
@@ -134,10 +178,11 @@ impl Render for Menu {
         shell
     }
 }
-pub fn run() {
-    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+pub fn run(replace_start: bool) {
+    gpui_kit::application().with_assets(gpui_kit::assets::Assets).run(move |cx| {
         gpui_kit::init(cx);
-        let options = WindowOptions { window_bounds: Some(WindowBounds::centered(None,size(px(850.),px(650.)),cx)), window_background: WindowBackgroundAppearance::Blurred, ..Default::default() };
-        gpui_kit::open_window(options, cx, |window,cx| cx.new(|cx| Menu::new(window,cx))).detach_and_log_err(cx);
+        let mut options = WindowOptions { window_bounds: Some(WindowBounds::centered(None,size(px(850.),px(650.)),cx)), window_background: WindowBackgroundAppearance::Blurred, ..Default::default() };
+        if replace_start { options.kind = WindowKind::PopUp; options.titlebar = None; options.is_movable = false; }
+        gpui_kit::open_window(options, cx, move |window,cx| cx.new(|cx| Menu::new(window,cx,replace_start))).detach_and_log_err(cx);
     });
 }

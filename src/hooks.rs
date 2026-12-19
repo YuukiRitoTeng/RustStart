@@ -1,0 +1,263 @@
+//! Opt-in Start entry integration. The hook thread never calls UI Automation or
+//! GPUI; the UIA thread only reads accessibility state. No Explorer mutation,
+//! DLL injection, registry change, taskbar region, or taskbar window styling.
+use async_channel::{Receiver, Sender};
+use ruststart::trigger::{LWIN, RWIN, WinTap};
+use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
+use windows::{core::w, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
+
+const INJECTED_MARK: usize = 0x5253_5452;
+// A recent exact accessibility hit is required for a mouse replacement.
+const HIT_TTL: Duration = Duration::from_millis(250);
+
+#[derive(Debug)]
+pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Dismiss }
+#[derive(Clone, Copy)]
+struct StartHit { taskbar: usize, taskbar_bounds: RECT, start_bounds: RECT, sampled: POINT, observed: Instant }
+struct Shared { active: AtomicBool, stopping: AtomicBool, thread_id: AtomicU32, menu: usize, hit: Mutex<Option<StartHit>> }
+struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<StartHit> }
+thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
+
+pub struct HookSession { shared: Arc<Shared>, mutex: HANDLE }
+impl HookSession {
+    pub fn start(menu: HWND) -> Result<(Self, Receiver<HookEvent>), String> {
+        if menu.0.is_null() || !unsafe { IsWindow(Some(menu)) }.as_bool() { return Err("开始菜单窗口尚未就绪，保留原生开始菜单".into()); }
+        // Session-local, and only for replacement mode. A second preview is harmless.
+        let mutex = unsafe { CreateMutexW(None, false, w!("Local\\RustStart.StartIntegration.v1")) }.map_err(|e| e.to_string())?;
+        if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+            let _ = unsafe { CloseHandle(mutex) };
+            return Err("已有 RustStart 接管进程；本窗口仅预览".into());
+        }
+        let (tx, rx) = async_channel::unbounded();
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), thread_id: AtomicU32::new(0), menu: menu.0 as usize, hit: Mutex::new(None) });
+        let hook_shared = shared.clone(); let hook_tx = tx.clone();
+        if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
+            let _ = unsafe { CloseHandle(mutex) };
+            return Err(format!("无法启动接管线程：{e}"));
+        }
+        let uia_shared = shared.clone(); let uia_tx = tx.clone();
+        if let Err(e) = thread::Builder::new().name("ruststart-uia".into()).spawn(move || uia_worker(uia_shared, uia_tx)) {
+            let _ = tx.try_send(HookEvent::Warning(format!("无法识别开始按钮，点击时使用原生菜单：{e}")));
+        }
+        Ok((Self { shared, mutex }, rx))
+    }
+    pub fn active(&self) -> bool { self.shared.active.load(Ordering::Acquire) }
+    pub fn hwnd(&self) -> HWND { HWND(self.shared.menu as *mut _) }
+    pub fn dismiss(&self) { unsafe { let _ = ShowWindow(self.hwnd(), SW_HIDE); } }
+}
+impl Drop for HookSession {
+    fn drop(&mut self) {
+        // Disable synchronously even if the hook loop has not yet received WM_QUIT.
+        self.shared.active.store(false, Ordering::Release);
+        self.shared.stopping.store(true, Ordering::Release);
+        let id = self.shared.thread_id.load(Ordering::Acquire);
+        if id != 0 { let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }; }
+        let _ = unsafe { CloseHandle(self.mutex) };
+    }
+}
+struct Hook(HHOOK);
+impl Drop for Hook { fn drop(&mut self) { let _ = unsafe { UnhookWindowsHookEx(self.0) }; } }
+fn hook_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
+    let mut msg = MSG::default();
+    // Ensure the thread message queue exists before advertising its ID.
+    unsafe { let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE); }
+    shared.thread_id.store(unsafe { GetCurrentThreadId() }, Ordering::Release);
+    if shared.stopping.load(Ordering::Acquire) { return; }
+    let result = (|| -> Result<(Hook, Hook), String> {
+        let module = unsafe { GetModuleHandleW(None) }.map_err(|e| e.to_string())?;
+        let instance: HINSTANCE = module.into();
+        let keyboard = Hook(unsafe { SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), Some(instance), 0) }.map_err(|e| format!("键盘接管安装失败：{e}"))?);
+        let mouse = Hook(unsafe { SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), Some(instance), 0) }.map_err(|e| format!("鼠标接管安装失败：{e}"))?);
+        Ok((keyboard,mouse))
+    })();
+    let (_keyboard, _mouse) = match result {
+        Ok(pair) => pair,
+        Err(error) => { let _ = tx.try_send(HookEvent::Failed(error)); return; }
+    };
+    STATE.with(|slot| *slot.borrow_mut() = Some(State { shared: shared.clone(), events: tx.clone(), key: WinTap::default(), captured: None }));
+    if !shared.stopping.load(Ordering::Acquire) {
+        shared.active.store(true, Ordering::Release);
+        let _ = tx.try_send(HookEvent::Ready);
+        while !shared.stopping.load(Ordering::Acquire) {
+            let result = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
+            if result <= 0 { break; }
+            unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
+        }
+    }
+    shared.active.store(false, Ordering::Release);
+    STATE.with(|slot| *slot.borrow_mut() = None);
+    shared.thread_id.store(0, Ordering::Release);
+    if !shared.stopping.load(Ordering::Acquire) { let _ = tx.try_send(HookEvent::Failed("接管线程退出，已恢复原生开始菜单".into())); }
+}
+
+fn modifier_down() -> bool {
+    [VK_CONTROL, VK_SHIFT, VK_MENU].iter().any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0)
+}
+fn extra_win_down(vk: u32) -> bool {
+    let other = if vk == LWIN { VK_RWIN } else { VK_LWIN };
+    (unsafe { GetAsyncKeyState(other.0 as i32) }) < 0
+}
+fn menu_hwnd(shared: &Shared) -> HWND { HWND(shared.menu as *mut _) }
+fn live(state: &State) -> bool {
+    state.shared.active.load(Ordering::Acquire) && !state.shared.stopping.load(Ordering::Acquire) && !state.events.is_closed() && unsafe { IsWindow(Some(menu_hwnd(&state.shared))) }.as_bool()
+}
+fn input(vk: u16, up: bool, extended: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if up { flags |= KEYEVENTF_KEYUP; }
+    if extended { flags |= KEYEVENTF_EXTENDEDKEY; }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VIRTUAL_KEY(vk), wScan: 0, dwFlags: flags, time: 0, dwExtraInfo: INJECTED_MARK } } }
+}
+fn replace_release(vk: u32) -> bool {
+    // Preserve the original Win-down and every other physical transition. For
+    // an isolated tap only, place an unassigned no-op key before the equivalent
+    // Win-up. Suppress the physical up only if the whole sequence was accepted.
+    // SendInput can be blocked by integrity levels: always fail open then.
+    let events = [input(0xe8, false, false), input(0xe8, true, false), input(vk as u16, true, true)];
+    let size = std::mem::size_of::<INPUT>() as i32;
+    let sent = unsafe { SendInput(&events, size) };
+    if sent == 1 { unsafe { let _ = SendInput(&[input(0xe8, true, false)], size); } }
+    sent == events.len() as u32
+}
+unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == 0 && lp.0 != 0 {
+        // SAFETY: Windows provides a KBDLLHOOKSTRUCT for HC_ACTION.
+        let event = unsafe { &*(lp.0 as *const KBDLLHOOKSTRUCT) };
+        let consumed = STATE.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else { return false; };
+            let Some(state) = slot.as_mut() else { return false; };
+            if !live(state) { return false; }
+            if event.dwExtraInfo == INJECTED_MARK { return false; }
+            if event.flags.0 & LLKHF_INJECTED.0 != 0 { state.key.cancel(); return false; }
+            match wp.0 as u32 {
+                WM_KEYDOWN | WM_SYSKEYDOWN => {
+                    let vk = event.vkCode;
+                    state.key.key_down(vk,event.time, matches!(vk,LWIN|RWIN) && (modifier_down() || extra_win_down(vk)));
+                    // Esc dismisses only our own foreground popup; it is never swallowed.
+                    if vk == VK_ESCAPE.0 as u32 && unsafe { GetForegroundWindow() } == menu_hwnd(&state.shared) {
+                        let _ = state.events.try_send(HookEvent::Dismiss);
+                    }
+                    false
+                }
+                WM_KEYUP | WM_SYSKEYUP => {
+                    let vk = event.vkCode;
+                    if state.key.key_up(vk,event.time) && !modifier_down() && !extra_win_down(vk) && replace_release(vk) {
+                        let _ = state.events.try_send(HookEvent::Toggle(None)); true
+                    } else { false }
+                }
+                _ => false,
+            }
+        });
+        if consumed { return LRESULT(1); }
+    }
+    unsafe { CallNextHookEx(None,code,wp,lp) }
+}
+
+fn contains(r: RECT, p: POINT) -> bool { p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom }
+fn rect(hwnd: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(hwnd,&mut r) }.ok()?; if r.right > r.left && r.bottom > r.top { Some(r) } else { None } }
+fn taskbar_at(pt: POINT) -> Option<HWND> {
+    let hit = unsafe { WindowFromPoint(pt) }; if hit.0.is_null() { return None; }
+    let root = unsafe { GetAncestor(hit, GA_ROOT) }; if root.0.is_null() { return None; }
+    let mut class = [0u16;64]; let n = unsafe { GetClassNameW(root,&mut class) };
+    if n <= 0 { return None; }
+    let name = String::from_utf16_lossy(&class[..n as usize]);
+    matches!(name.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd").then_some(root)
+}
+fn hit_geometry_valid(h: StartHit, pt: POINT) -> bool {
+    contains(h.start_bounds, pt) && taskbar_at(pt).is_some_and(|window| window.0 as usize == h.taskbar && rect(window) == Some(h.taskbar_bounds))
+}
+fn recent_start(shared: &Shared, pt: POINT) -> Option<StartHit> {
+    let guard = shared.hit.try_lock().ok()?; let hit = (*guard)?; drop(guard);
+    if hit.observed.elapsed() > HIT_TTL || (pt.x as i64 - hit.sampled.x as i64).abs() > 12 || (pt.y as i64-hit.sampled.y as i64).abs() > 12 { return None; }
+    hit_geometry_valid(hit,pt).then_some(hit)
+}
+unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
+    if code == 0 && lp.0 != 0 {
+        // SAFETY: Windows provides an MSLLHOOKSTRUCT for HC_ACTION.
+        let event = unsafe { &*(lp.0 as *const MSLLHOOKSTRUCT) };
+        let consumed = STATE.with(|slot| {
+            let Ok(mut slot) = slot.try_borrow_mut() else { return false; };
+            let Some(state) = slot.as_mut() else { return false; };
+            let msg = wp.0 as u32;
+            if event.flags & 1 != 0 { state.key.cancel(); return false; } // LLMHF_INJECTED
+            if msg == WM_LBUTTONUP {
+                if let Some(captured) = state.captured.take() {
+                    if live(state) && !modifier_down() && hit_geometry_valid(captured,event.pt) {
+                        let _ = state.events.try_send(HookEvent::Toggle(Some((event.pt.x,event.pt.y))));
+                    }
+                    return true; // match the previously consumed down; no stray up
+                }
+                return false;
+            }
+            if !live(state) { return false; }
+            if matches!(msg, WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN|WM_MOUSEWHEEL|WM_MOUSEHWHEEL) { state.key.cancel(); }
+            if msg == WM_LBUTTONDOWN {
+                state.captured = None;
+                if !modifier_down() && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } >= 0 && unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } >= 0 {
+                    if let Some(hit) = recent_start(&state.shared,event.pt) { state.captured=Some(hit); return true; }
+                }
+            }
+            if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN) && unsafe { IsWindowVisible(menu_hwnd(&state.shared)) }.as_bool() && rect(menu_hwnd(&state.shared)).is_some_and(|r| !contains(r,event.pt)) {
+                let _ = state.events.try_send(HookEvent::Dismiss);
+            }
+            false
+        });
+        if consumed { return LRESULT(1); }
+    }
+    unsafe { CallNextHookEx(None,code,wp,lp) }
+}
+
+fn uia_hit(uia: &IUIAutomation) -> Option<StartHit> {
+    let observed = Instant::now(); let mut pt = POINT::default();
+    unsafe { GetCursorPos(&mut pt) }.ok()?;
+    let tray = taskbar_at(pt)?; let bounds = rect(tray)?;
+    let mut item = unsafe { uia.ElementFromPoint(pt) }.ok()?;
+    let walker = unsafe { uia.RawViewWalker() }.ok()?;
+    // A point may resolve to the button's icon/text child. Never guess a button
+    // from its location, localised text, pixel colour or neighbouring controls.
+    for _ in 0..5 {
+        if unsafe { item.CurrentAutomationId() }.ok().is_some_and(|id| id.to_string() == "StartButton") {
+            let start = unsafe { item.CurrentBoundingRectangle() }.ok()?;
+            if contains(start,pt) && start.left >= bounds.left && start.top >= bounds.top && start.right <= bounds.right && start.bottom <= bounds.bottom && observed.elapsed() <= HIT_TTL {
+                return Some(StartHit { taskbar: tray.0 as usize, taskbar_bounds: bounds, start_bounds: start, sampled: pt, observed });
+            }
+            return None;
+        }
+        item = unsafe { walker.GetParentElement(&item) }.ok()?;
+    }
+    None
+}
+fn uia_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
+    // UI Automation requires its own COM MTA. No COM calls from either hook.
+    let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if hr.is_err() { let _ = tx.try_send(HookEvent::Warning("UI Automation 无法初始化；原生开始按钮保留".into())); return; }
+    {
+        let uia: windows::core::Result<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER) };
+        match uia {
+            Ok(uia) => while !shared.stopping.load(Ordering::Acquire) {
+                let sampled = if shared.active.load(Ordering::Acquire) { uia_hit(&uia) } else { None };
+                if let Ok(mut hit) = shared.hit.lock() { *hit = sampled; }
+                thread::sleep(Duration::from_millis(100));
+            },
+            Err(e) => { let _ = tx.try_send(HookEvent::Warning(format!("UI Automation 不可用，点击使用原生开始菜单：{e}"))); }
+        }
+    }
+    unsafe { CoUninitialize(); }
+}
+
+/// Operates only on the RustStart HWND, never on any taskbar window.
+pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
+    if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return false; }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
+    let monitor = match anchor { Some((x,y)) => unsafe { MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONEAREST) }, None => unsafe { MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTONEAREST) } };
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if unsafe { GetMonitorInfoW(monitor,&mut info) }.as_bool() {
+        if let Some(r) = rect(hwnd) {
+            let width = r.right-r.left; let height = r.bottom-r.top; let work = info.rcWork;
+            let x = (work.left + (work.right-work.left-width)/2).max(work.left);
+            let y = (work.bottom-height-12).max(work.top);
+            let _ = unsafe { SetWindowPos(hwnd,None,x,y,0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE) };
+        }
+    }
+    unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
+    true
+}

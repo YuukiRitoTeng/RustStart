@@ -181,6 +181,17 @@ impl RuntimeSettings {
                 };
                 if visible.is_some_and(|key|!self.boolean(key,true)){return false;}
             }
+            if cmd=="shutdown_box"&&style==MenuStyle::Win7{
+                let names=super::settings_text::tokens(&self.text("ShutdownW7").unwrap_or_default()," \t;,");
+                if !names.is_empty(){
+                    item.children.retain(|entry|{
+                        if entry.kind!=custom_menu::ItemKind::Command{return true;}
+                        let command=entry.command.as_deref().unwrap_or("");
+                        let command=command.strip_suffix("_noupdate").unwrap_or(command);
+                        names.iter().any(|name|name.eq_ignore_ascii_case(command))
+                    });
+                }
+            }
             self.apply_menu_settings(&mut item.children,style);
             true
         });
@@ -220,6 +231,14 @@ pub fn save(settings:&RuntimeSettings)->io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn power_submenu_whitelist_includes_no_update_variants(){
+        let mut settings=RuntimeSettings::default();
+        settings.set("ShutdownW7",SettingValue::Text("restart, lock".into())).unwrap();
+        let menu=settings.menu();
+        let power=menu.items.iter().find(|item|item.is_command("shutdown_box")).unwrap();
+        let commands=power.children.iter().filter_map(|item|item.command.as_deref()).collect::<Vec<_>>();
+        assert_eq!(commands,["lock","restart_noupdate","restart"]);
+    }
     #[test] fn linked_classic_and_win7_values_are_one_setting(){
         let mut s=RuntimeSettings::default();
         s.set("MaxRecentDocuments2",SettingValue::Int(8)).unwrap();

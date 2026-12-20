@@ -85,7 +85,8 @@ fn expandable(row:&RowAction,settings:&RuntimeSettings)->bool{
             let action=commands::resolve(i);
             match action{
                 MenuAction::Programs=>settings.style()!=MenuStyle::Win7||settings.integer("ProgramsStyle",1)==0,
-                MenuAction::Apps|MenuAction::RecentPrograms|MenuAction::Submenu|MenuAction::Power(PowerCommand::ShutdownDialog)=>true,
+                MenuAction::Apps|MenuAction::RecentPrograms|MenuAction::Submenu=>true,
+                MenuAction::Power(PowerCommand::ShutdownDialog)=>!i.has_flag("NOEXPAND")&&!i.children.is_empty(),
                 MenuAction::Folder(_)=>!i.has_flag("NOEXPAND"),
                 MenuAction::Shell(target)=>i.is_command("control_panel")&&!i.has_flag("NOEXPAND")&&target.starts_with("::{"),
                 _=>false,

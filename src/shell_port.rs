@@ -492,6 +492,12 @@ pub fn run_dialog()->Result<(),String>{
     let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
     result(unsafe{shell.FileRun()})
 }
+pub fn windows_security()->Result<(),String>{
+    if !remote_session(){return Err("Windows 安全入口仅适用于远程桌面会话".into());}
+    let _apartment=Apartment::new()?;
+    let shell:IShellDispatch4=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
+    result(unsafe{shell.WindowsSecurity()})
+}
 pub fn toggle_desktop()->Result<(),String>{
     let _apartment=Apartment::new()?;
     let shell:IShellDispatch4=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
@@ -525,7 +531,11 @@ pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Op
             let _=unsafe{DefWindowProcW(owner,WM_SYSCOMMAND,WPARAM(SC_MONITORPOWER as usize),LPARAM(2))};
             Ok(())
         },
-        ShutdownDialog=>Err("请选择具体电源操作".into()),
+        ShutdownDialog=>{
+            let _apartment=Apartment::new()?;
+            let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
+            result(unsafe{shell.ShutdownWindows()})
+        },
     }
 }
 pub fn search_uri(query:&str)->String{

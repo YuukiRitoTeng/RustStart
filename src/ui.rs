@@ -101,7 +101,7 @@ fn show_programs_for_style(settings:&RuntimeSettings)->bool{settings.style()!=Me
 fn power_label(p:PowerCommand)->&'static str{
     use PowerCommand::*;
     match p{Lock=>"锁定",Sleep=>"睡眠",Hibernate=>"休眠",LogOff=>"注销",Restart=>"重启",Shutdown=>"关机",
-        RestartNoUpdate=>"重启（不安装更新）",ShutdownNoUpdate=>"关机（不安装更新）",SwitchUser=>"切换用户",Disconnect=>"断开连接",MonitorOff=>"关闭显示器",ShutdownDialog=>"电源"}
+        RestartNoUpdate=>"重启（不安装更新）",ShutdownNoUpdate=>"关机（不安装更新）",SwitchUser=>"切换用户",Disconnect=>"断开连接",MonitorOff=>"关闭显示器",ShutdownDialog=>"关机选项"}
 }
 
 impl Menu{
@@ -437,6 +437,20 @@ impl Menu{
     fn node_click(&mut self,node:&Node,cx:&mut Context<Self>){
         if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
     }
+    fn request_power(&mut self,power:PowerCommand,window:&mut Window,cx:&mut Context<Self>){
+        self.close_popups_from(0,cx);
+        if !shell_port::power_available(power,&self.settings){self.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
+        if power==PowerCommand::ShutdownDialog{
+            if let Some(h)=&self.hook{h.dismiss();}
+            let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
+            if let Err(e)=shell_port::execute_power(power,hwnd){self.error=Some(e);}
+        }else{self.confirmation=Some(power);}
+        cx.notify();
+    }
+    fn primary_power(&self)->Option<PowerCommand>{
+        let power=if self.settings.style()==MenuStyle::Win7{commands::shutdown_button(self.settings.integer("ShutdownCommand",1))}else{Some(PowerCommand::ShutdownDialog)};
+        power.filter(|power|shell_port::power_available(*power,&self.settings))
+    }
     fn command(&mut self,item:MenuItem,window:&mut Window,cx:&mut Context<Self>){
         if item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){
             self.error=Some("当前 Windows 策略或会话不允许此操作".into());cx.notify();return;
@@ -448,7 +462,8 @@ impl Menu{
             MenuAction::RecentPrograms=>self.navigate(Page::Recent,cx),
             MenuAction::Settings=>self.navigate(Page::Settings,cx),
             MenuAction::Search=>{self.search.update(cx,|state,cx|state.focus(window,cx));},
-            MenuAction::Submenu|MenuAction::Power(PowerCommand::ShutdownDialog)=>self.navigate(Page::Commands(label,item.children),cx),
+            MenuAction::Submenu=>self.navigate(Page::Commands(label,item.children),cx),
+            MenuAction::Power(PowerCommand::ShutdownDialog)=>self.request_power(PowerCommand::ShutdownDialog,window,cx),
             MenuAction::Folder(names)=>{
                 let title=label.clone();let open=item.has_flag("NOEXPAND");
                 match shell_port::known_targets(&names){
@@ -468,7 +483,8 @@ impl Menu{
             MenuAction::RunDialog=>{
                 if let Err(e)=shell_port::run_dialog(){self.error=Some(e);}else if let Some(h)=&self.hook{h.dismiss();}
             }
-            MenuAction::Power(power)=>self.confirmation=Some(power),
+            MenuAction::Power(power)=>self.request_power(power,window,cx),
+            MenuAction::WindowsSecurity=>{if let Some(h)=&self.hook{h.dismiss();}if let Err(e)=shell_port::windows_security(){self.error=Some(e);}},
             MenuAction::Unavailable(reason)=>self.error=Some(reason.into()),
             MenuAction::Help=>self.launch("https://github.com/YuukiRitoTeng/RustStart/blob/rewrite/open-shell/docs/open-shell-port.md",None,false,cx),
         }
@@ -674,6 +690,7 @@ impl Menu{
             if let Some(row)=current.and_then(|i|rows.get(i)){
                 match &row.action{
                     RowAction::Node(node,_) if row.id.starts_with("tree-")&&node.folder()=>self.toggle_tree(node,cx),
+                    RowAction::Command(item) if item.is_command("shutdown_box")&&item.has_flag("SPLIT")=>if let Some(power)=self.primary_power(){self.request_power(power,window,cx);}else{self.activate_root_row(row.action.clone(),window,cx);},
                     action=>self.activate_root_row(action.clone(),window,cx),
                 }
                 cx.stop_propagation();cx.notify();return;
@@ -786,9 +803,18 @@ impl Menu{
             ItemKind::Command=>{}
         }
         if item.is_command("search_box")||item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){return div().into_any_element();}
-        let label=commands::item_label(item);let item=item.clone();let hover_item=item.clone();let submenu=!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_))&&!item.has_flag("NOEXPAND");
+        let label=commands::item_label(item);let item=item.clone();let hover_item=item.clone();let submenu=!item.has_flag("NOEXPAND")&&(!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_)));
         let id=format!("{id}-{}",item.name);
         let (focus,anchor)=self.row_focus(&id,column,RowAction::Command(item.clone()),cx);
+        if item.is_command("shutdown_box")&&item.has_flag("SPLIT")&&submenu{
+            if let Some(power)=self.primary_power(){
+                let arrow=item.clone();let primary_id=format!("{id}-primary");let arrow_id=format!("{id}-arrow");
+                return div().id(SharedString::from(id)).track_focus(&focus).anchor_scroll(Some(anchor)).flex().gap_1().items_center()
+                    .child(div().flex_1().child(control(primary_id,power_label(power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
+                    .child(control(arrow_id,"›",false,cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(arrow.clone()),window,cx))))
+                    .into_any_element();
+            }
+        }
         div().id(SharedString::from(id)).role(Role::Button).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).w_full().rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
             .hover(|s|s.bg(rgba(0x47636a8c))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
@@ -916,6 +942,19 @@ impl Menu{
                     .child(value.to_string())
                     .child(control(format!("{key}-more"),"+",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value+1).min(100)),cx))))));
             }
+        }
+        if self.settings.style()==MenuStyle::Win7{
+            let mut modes=div().flex().flex_wrap().gap_1();
+            for value in 0..=8{
+                let name=commands::shutdown_button(value).map(power_label).unwrap_or("仅展开");
+                modes=modes.child(control(format!("shutdown-mode-{value}"),name,self.settings.integer("ShutdownCommand",1)==value,cx.listener(move|this,_,_,cx|this.set("ShutdownCommand",SettingValue::Int(value),cx))));
+            }
+            panel=panel.child(div().text_lg().child("电源主按钮")).child(modes)
+                .child(control("edit-power-list","编辑电源子菜单命令",false,cx.listener(|this,_,window,cx|{
+                    let input=cx.new(|cx|InputState::new(window,cx).placeholder("留空显示全部，或用逗号分隔命令名"));
+                    let value=this.settings.text("ShutdownW7").unwrap_or_default();input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting("ShutdownW7".into(),"允许显示的电源命令".into(),input),cx);
+                })));
         }
         panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
@@ -1074,7 +1113,7 @@ impl Render for Menu {
                     let mut second=false;
                     for (i,item) in layout.items.iter().enumerate(){
                         if item.kind==ItemKind::ColumnBreak{second=true;continue;}
-                        if item.is_command("search_box")||(inline_programs||!show_programs_for_style(&self.settings))&&item.is_command("programs"){continue;}
+                        if item.is_command("search_box")||layout.style==MenuStyle::Win7&&item.is_command("shutdown_box")||(inline_programs||!show_programs_for_style(&self.settings))&&item.is_command("programs"){continue;}
                         let row=self.command_row(item,format!("root-{i}"),usize::from(second&&layout.style!=MenuStyle::Classic1),cx);
                         if second&&layout.style!=MenuStyle::Classic1{right=right.child(row);}else{left=left.child(row);}
                     }
@@ -1314,14 +1353,11 @@ impl Render for Menu {
                     if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
                 })))
                 .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
-                .child(control("footer-power","电源",false,cx.listener(|this,_,_,cx|{
-                    let layout=this.settings.menu();
-                    let mut items=layout.items.into_iter().find(|i|i.is_command("shutdown_box")).map(|i|i.children).unwrap_or_default();
-                    if items.is_empty(){
-                        items=ruststart::openshell::catalog::standard_commands().iter().filter(|row|matches!(row.command.as_str(),"lock"|"sleep"|"hibernate"|"logoff"|"restart"|"shutdown"|"switch_user"|"disconnect"|"restart_noupdate"|"shutdown_noupdate"|"monitor_off")).map(|row|MenuItem{name:row.command.clone(),kind:ItemKind::Command,command:Some(row.command.clone()),standard:Some(row),link:None,label:None,tip:None,icon:None,flags:Vec::new(),children:Vec::new()}).collect();
-                    }
-                    this.navigate(Page::Commands("电源".into(),items),cx);
-                })))
+                .when_some(layout.items.iter().find(|i|i.is_command("shutdown_box")&&layout.style==MenuStyle::Win7&&shell_port::command_available("shutdown_box",&self.settings)).cloned(),|row,item|{
+                    let primary=self.primary_power();
+                    row.when_some(primary,|row,power|row.child(control("footer-power-primary",power_label(power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
+                        .when(!item.children.is_empty()||primary.is_none(),|row|row.child(control("footer-power-menu",if primary.is_some(){"›"}else{"电源"},false,cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx)))))
+                })
                 .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit","退出",false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();}))))))
     }
 }

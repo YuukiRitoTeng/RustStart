@@ -9,7 +9,7 @@ pub enum PowerCommand { Lock, Sleep, Hibernate, LogOff, Restart, Shutdown, Resta
 pub enum MenuAction {
     Programs, Apps, Search, RecentPrograms, Settings, Submenu,
     Folder(Vec<String>), Shell(String), Command(String), RunDialog,
-    Power(PowerCommand), Help, Unavailable(&'static str),
+    Power(PowerCommand), WindowsSecurity, Help, Unavailable(&'static str),
 }
 pub fn resolve(item: &MenuItem) -> MenuAction {
     if let Some(command) = item.command.as_deref() {
@@ -36,7 +36,7 @@ pub fn resolve(item: &MenuItem) -> MenuAction {
             "monitor_off" => Some(MenuAction::Power(PowerCommand::MonitorOff)),
             "shutdown_box" => Some(MenuAction::Power(PowerCommand::ShutdownDialog)),
             "undock" => Some(MenuAction::Unavailable("Windows 11 不提供旧式停靠站弹出命令")),
-            "windows_security" => Some(MenuAction::Unavailable("仅受支持的远程会话可用")),
+            "windows_security" => Some(MenuAction::WindowsSecurity),
             "homegroup" => Some(MenuAction::Unavailable("家庭组已从 Windows 11 移除")),
             "games" => Some(MenuAction::Unavailable("旧版游戏资源管理器已移除")),
             "search_people" => Some(MenuAction::Unavailable("旧式人员搜索对话框已移除")),
@@ -57,6 +57,13 @@ pub fn resolve(item: &MenuItem) -> MenuAction {
     }
     if let Some(command) = &item.command { return MenuAction::Command(command.clone()); }
     MenuAction::Submenu
+}
+/// Source SettingsUI.cpp SHUTDOWN_TYPE enumeration.
+pub fn shutdown_button(mode:i64)->Option<PowerCommand>{
+    use PowerCommand::*;
+    Some(match mode{
+        1=>Shutdown,2=>Restart,3=>LogOff,4=>Sleep,5=>Hibernate,6=>Lock,7=>SwitchUser,8=>ShutdownDialog,_=>return None,
+    })
 }
 pub fn command_label(command: &str) -> &str {
     match command {
@@ -90,6 +97,11 @@ pub fn item_label(item: &MenuItem) -> String {
 mod tests {
     use super::*;
     use crate::openshell::{catalog,custom_menu::{parse_menu,MenuOptions,MenuStyle}};
+    #[test]
+    fn source_shutdown_setting_maps_each_primary_action(){
+        use PowerCommand::*;
+        assert_eq!((0..=9).map(shutdown_button).collect::<Vec<_>>(),[None,Some(Shutdown),Some(Restart),Some(LogOff),Some(Sleep),Some(Hibernate),Some(Lock),Some(SwitchUser),Some(ShutdownDialog),None]);
+    }
     #[test]
     fn all_standard_commands_resolve_explicitly() {
         for row in catalog::standard_commands() {

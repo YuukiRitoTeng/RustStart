@@ -47,6 +47,7 @@ struct Menu {
     row_handles:RefCell<HashMap<String,(FocusHandle,ScrollAnchor)>>,
     settings:RuntimeSettings,
     theme:ruststart::openshell::skin::Theme,
+    skin_dpi:u32,
     skin_image:crate::skin_port::BitmapCache,
     glass_state:Option<bool>,
     save_allowed:bool,
@@ -136,8 +137,9 @@ impl Menu{
                 Err(e)=>(None,Some(e))
             }
         }else{(None,None)};
-        let (theme,skin_error)=match crate::skin_port::load(&settings){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
-        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
+        let skin_dpi=(window.scale_factor()*96.).round()as u32;
+        let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
+        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
@@ -227,7 +229,7 @@ impl Menu{
         cx.notify();
     }
     fn update_theme(&mut self){
-        match crate::skin_port::load(&self.settings){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
+        match crate::skin_port::load(&self.settings,self.skin_dpi){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
     }
     fn restart_watch(&mut self,cx:&mut Context<Self>){
         self._watch.take();
@@ -842,7 +844,7 @@ impl Menu{
     }
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
         match self.settings.set(key,value){Ok(())=>{
-            if key.starts_with("Skin")||key=="MenuStyle"{self.update_theme();}
+            if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"){self.update_theme();}
             if key=="PinnedItemsPath"{self.restart_watch(cx);}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
@@ -1066,6 +1068,8 @@ impl Menu{
 }
 impl Render for Menu {
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let dpi=(window.scale_factor()*96.).round()as u32;
+        if self.skin_dpi!=dpi{self.skin_dpi=dpi;self.update_theme();}
         let hint=if self.settings.boolean("SearchHint",false){self.settings.text("SearchHintText").unwrap_or_default()}else{"搜索程序、文件或设置".to_owned()};
         if self.search_hint!=hint{
             self.search_hint=hint.clone();let search=self.search.clone();

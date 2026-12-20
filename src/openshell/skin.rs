@@ -11,12 +11,33 @@ pub struct Theme{
 impl Default for Theme{
     fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5}}
 }
-fn color(text:&SettingsText,name:&str)->Option<u32>{
-    let value=text.find(name)?;
-    let first=tokens(value,", \t").first()?.to_owned();
-    if let Some(hex)=first.strip_prefix('#'){
-        u32::from_str_radix(hex,16).ok().map(|value|value&0xffffff)
-    }else{first.parse::<u32>().ok().map(|v|v&0xffffff)}
+/// Source SkinManager color fallback chain: system/immersive names followed
+/// by a literal RGB fallback. A lookup failure never fabricates a color.
+pub fn resolve_color(value:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>{
+    if let Some(names)=value.strip_prefix('$'){
+        for name in names.split('|'){
+            let name=name.trim().trim_start_matches('$');
+            if let Some(hex)=name.strip_prefix('#'){
+                if let Ok(rgb)=u32::from_str_radix(hex,16){return Some(0xff000000|(rgb&0xffffff));}
+            }else if let Some(rgb)=lookup(name){return Some(0xff000000|(rgb&0xffffff));}
+        }
+        None
+    }else if let Some(hex)=value.strip_prefix('#'){
+        u32::from_str_radix(hex,16).ok()
+    }else{value.parse::<u32>().ok()}
+}
+fn color(text:&SettingsText,name:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>{
+    let first=tokens(text.find(name)?,", \t").into_iter().next()?;
+    resolve_color(&first,lookup).map(|rgb|rgb&0xffffff)
+}
+pub fn environment_flags(dpi:u32,touch:bool,search:bool,two_columns:bool)->Vec<&'static str>{
+    let mut values=Vec::new();
+    if two_columns{values.push("TWO_COLUMNS");}
+    if dpi>=144{values.push("HIGH_DPI");}
+    if let Some((_,flag))=[(240,"240_DPI"),(216,"216_DPI"),(192,"192_DPI"),(168,"168_DPI"),(144,"144_DPI"),(120,"120_DPI")].into_iter().find(|(d,_)|dpi>=*d){values.push(flag);}
+    if touch{values.push("TOUCH_ENABLED");}
+    if search{values.push("SEARCHBOX");}
+    values
 }
 pub fn variation_id(body:&str,variation:&str)->Option<u16>{
     if variation.is_empty(){return None;}
@@ -111,13 +132,16 @@ pub fn theme(text:&str,options:&str,two_columns:bool)->Theme{
     theme_from_settings(&effective_settings(text,options,two_columns))
 }
 pub fn theme_from_settings(settings:&SettingsText)->Theme{
+    theme_from_settings_with(settings, &|_|None)
+}
+pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Option<u32>)->Theme{
     let mut result=Theme::default();
-    result.main=color(settings,"Main_background").unwrap_or(result.main);
-    result.text=color(settings,"Main_text_color").unwrap_or(result.text);
-    result.secondary=color(settings,"Main2_background").unwrap_or(result.main);
-    result.secondary_text=color(settings,"Main2_text_color").or_else(||color(settings,"Main_text_color2")).unwrap_or(result.text);
-    result.submenu=color(settings,"Submenu_background").unwrap_or(result.main);
-    result.submenu_text=color(settings,"Submenu_text_color").unwrap_or(result.text);
+    result.main=color(settings,"Main_background",lookup).unwrap_or(result.main);
+    result.text=color(settings,"Main_text_color",lookup).unwrap_or(result.text);
+    result.secondary=color(settings,"Main2_background",lookup).unwrap_or(result.main);
+    result.secondary_text=color(settings,"Main2_text_color",lookup).or_else(||color(settings,"Main_text_color2",lookup)).unwrap_or(result.text);
+    result.submenu=color(settings,"Submenu_background",lookup).unwrap_or(result.main);
+    result.submenu_text=color(settings,"Submenu_text_color",lookup).unwrap_or(result.text);
     if let Some(padding)=settings.find("Main_padding"){
         let p=tokens(padding,", \t");
         if p.len()>=4{for (i,v) in p[..4].iter().enumerate(){if let Ok(value)=v.parse::<i32>(){result.padding[i]=value.clamp(0,64);}}}
@@ -131,6 +155,14 @@ pub fn theme_from_settings(settings:&SettingsText)->Theme{
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn source_color_fallback_and_environment_flags(){
+        let lookup=|name:&str|if name=="SystemMenu"{Some(0x123456)}else{None};
+        assert_eq!(resolve_color("$Unknown|$SystemMenu|#ffffff",&lookup),Some(0xff123456));
+        assert_eq!(resolve_color("$Unknown|#445566",&lookup),Some(0xff445566));
+        assert_eq!(resolve_color("#010203",&lookup),Some(0x010203));
+        assert_eq!(environment_flags(192,true,true,true),["TWO_COLUMNS","HIGH_DPI","192_DPI","TOUCH_ENABLED","SEARCHBOX"]);
+        assert_eq!(environment_flags(120,false,false,false),["120_DPI"]);
+    }
     #[test]fn source_radio_and_custom_macros_follow_conditions(){
         let source="OPTION RADIOGROUP=Mode,0, \"LIGHT DARK\"\nOPTION LIGHT=Light,1\nOPTION DARK=Dark,0\nOPTION_NUMBER SIZE=Size,0,DARK\nOPTION_COLOR ACCENT=Accent,0,DARK\nOPTION_IMAGE PHOTO=Picture,0,DARK\n[LIGHT]\nMain_background=#ffffff\n[DARK]\nMain_background=@ACCENT@\nMain_padding=@SIZE@,2,3,4\nMain_bitmap=@PHOTO@";
         let values=evaluate(source,"LIGHT=0\nDARK=1\nSIZE=12\nACCENT=112233\nPHOTO=C:\\image.png",&[]);

@@ -494,7 +494,7 @@ pub fn run_dialog()->Result<(),String>{
 }
 pub fn toggle_desktop()->Result<(),String>{
     let _apartment=Apartment::new()?;
-    let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
+    let shell:IShellDispatch4=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
     result(unsafe{shell.ToggleDesktop()})
 }
 pub fn execute_command(command:&str)->Result<(),String>{

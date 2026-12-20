@@ -225,3 +225,37 @@ impl BitmapCache{
         Some(image)
     }
 }
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use ruststart::openshell::runtime_settings::SettingValue;
+    #[test]
+    fn native_skin_loads_variant_custom_png_and_monitor_conditions(){
+        let directory=std::env::temp_dir().join(format!("RustStart-skin-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&directory).unwrap();
+        struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _temp=Temp(directory.clone());
+        let path=directory.join("test.txt");
+        fs::write(&path,"Variation1=1, Light\nVariation2=2, Dark\nOPTION_IMAGE PHOTO=Custom,0\nMain_background=#112233\n[FALSE]\nMain_background=#ffffff").unwrap();
+        fs::write(directory.join("2.txt"),"Main_background=$SystemMenu|#445566\nMain_bitmap=@PHOTO@\nMain_bitmap_slices_X=1,0,1\nMain_bitmap_slices_Y=1,0,1\nMain_opacity=alpha\n[144_DPI]\nMain_text_color=#445566").unwrap();
+        image::RgbaImage::from_pixel(2,2,image::Rgba([7,8,9,126])).save(directory.join("photo.png")).unwrap();
+        let mut settings=RuntimeSettings::default();
+        for (name,value) in [("SkinW7",path.to_string_lossy().into_owned()),("SkinVariationW7","Dark".into()),("SkinOptionsW7","PHOTO=photo.png".into())]{
+            settings.set(name,SettingValue::Text(value)).unwrap();
+        }
+        let theme=load(&settings,144).unwrap();
+        assert_eq!(theme.main,system_color("SystemMenu").unwrap());
+        assert_eq!(theme.text,0x445566);
+        let background=theme.main_bitmap.unwrap();
+        assert!(background.alpha);
+        assert_eq!(background.slices_x,[1,0,1]);
+        assert_eq!(&background.raster.rgba[..4],[7,8,9,126]);
+        assert_eq!(background.render(4,4,None,None).unwrap().rgba.len(),64);
+    }
+    #[test]
+    fn native_color_chain_can_resolve_system_value_or_hex(){
+        assert!(system_color("SystemMenu").is_some());
+        assert_eq!(skin::resolve_color("$Invalid|#123456",&system_color),Some(0xff123456));
+    }
+}

@@ -6,7 +6,7 @@ use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
 use ruststart::openshell::{
     commands::{self,MenuAction,PowerCommand},custom_menu::{MenuItem,ItemKind,MenuStyle},
-    runtime_settings::{self,RuntimeSettings,SettingValue},search_match,settings_backup,navigation::{self,Direction},
+    runtime_settings::{self,RuntimeSettings,SettingValue},search_match,settings_backup,navigation::{self,Direction},search_groups::{self,Category},
 };
 use std::{cell::RefCell,collections::{HashMap,HashSet},sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use windows::Win32::Foundation::HWND;
@@ -72,6 +72,9 @@ struct Menu {
     loading:bool,
     searching:bool,
     selected:usize,
+    search_expanded:Option<Category>,
+    search_view_rows:usize,
+    search_hint:String,
     error:Option<String>,
     backup_notice:Option<String>,
     hook:Option<HookSession>,
@@ -105,7 +108,7 @@ impl Menu{
         let search=cx.new(|cx|InputState::new(window,cx).placeholder("搜索程序、文件或设置"));
         let sub=cx.subscribe_in(&search,window,|this,_,event:&InputEvent,_,cx|{
             match event{
-                InputEvent::Change=>{this.close_popups_from(0,cx);this.selected=0;this.context=None;this.start_search(cx);}
+                InputEvent::Change=>{this.close_popups_from(0,cx);this.selected=0;this.search_expanded=None;this.context=None;this.start_search(cx);}
                 InputEvent::PressEnter{..}=>{
                     let query=this.search.read(cx).value().to_string();
                     if !query.trim().is_empty(){
@@ -148,7 +151,7 @@ impl Menu{
         let (theme,skin_error)=match crate::skin_port::load(&settings){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);
         if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
@@ -267,7 +270,7 @@ impl Menu{
             });
         }).detach();cx.notify();
     }
-    fn results(&self,cx:&App)->Vec<Entry>{
+    fn all_results(&self,cx:&App)->Vec<Entry>{
         let query=self.search.read(cx).value().to_string();
         let mut output=Vec::new();
         if self.settings.boolean("SearchPrograms",true){
@@ -312,6 +315,19 @@ impl Menu{
         }
         output.extend(self.indexed.iter().cloned());
         output
+    }
+    fn result_sections(&self,cx:&App)->Vec<search_groups::Section>{
+        let entries=self.all_results(cx);
+        let (collapsed,expanded)=if self.settings.style()==MenuStyle::Win7{
+            let categories=Category::ORDER.iter().filter(|category|entries.iter().any(|e|Category::of(e)==**category)).count().max(1);
+            ((self.search_view_rows/categories).max(3),self.search_view_rows.max(3))
+        }else{
+            (self.settings.integer("SearchResults",5).clamp(0,100)as usize,self.settings.integer("SearchResultsMax",20).clamp(0,200)as usize)
+        };
+        search_groups::sections(entries,collapsed,expanded,self.search_expanded)
+    }
+    fn results(&self,cx:&App)->Vec<Entry>{
+        self.result_sections(cx).into_iter().flat_map(|section|section.entries).collect()
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
@@ -851,6 +867,24 @@ impl Menu{
             modes=modes.child(control(format!("searchbox-{value}"),label,self.settings.integer("SearchBox",1)==value,cx.listener(move|this,_,_,cx|this.set("SearchBox",SettingValue::Int(value),cx))));
         }
         panel=panel.child(modes);
+        let custom=self.settings.boolean("SearchHint",false);
+        panel=panel.child(div().flex().items_center().justify_between().child("自定义搜索提示")
+            .child(control("search-hint-toggle",if custom{"开启"}else{"关闭"},custom,cx.listener(move|this,_,_,cx|this.set("SearchHint",SettingValue::Bool(!custom),cx))))
+            .when(custom,|row|row.child(control("search-hint-edit","编辑提示",false,cx.listener(|this,_,window,cx|{
+                let value=this.settings.text("SearchHintText").unwrap_or_default();
+                let input=cx.new(|cx|InputState::new(window,cx));
+                input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                this.navigate(Page::EditSetting("SearchHintText".into(),"搜索提示".into(),input),cx);
+            })))));
+        if self.settings.style()!=MenuStyle::Win7{
+            for (key,label,default) in [("SearchResults","每类初始结果数",5),("SearchResultsMax","展开类别结果数",20)]{
+                let value=self.settings.integer(key,default).clamp(0,100);
+                panel=panel.child(div().flex().items_center().justify_between().child(label).child(div().flex().items_center().gap_2()
+                    .child(control(format!("{key}-less"),"−",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value-1).max(0)),cx))))
+                    .child(value.to_string())
+                    .child(control(format!("{key}-more"),"+",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value+1).min(100)),cx))))));
+            }
+        }
         panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
@@ -876,6 +910,11 @@ impl Menu{
         panel=panel.child(control("reset-pin-order","恢复固定项自动排序",false,cx.listener(|this,_,_,cx|{
             this.settings.order.remove("pinned");this.persist();this.refresh(cx);
         })));
+        let mut recent_sort=div().flex().gap_2();
+        for (value,label) in [(0,"名称"),(1,"文件类型"),(2,"日期（最近优先）")]{
+            recent_sort=recent_sort.child(control(format!("doc-sort-{value}"),label,self.settings.integer("SortRecentDocuments",0)==value,cx.listener(move|this,_,_,cx|this.set("SortRecentDocuments",SettingValue::Int(value),cx))));
+        }
+        panel=panel.child(div().text_lg().child("最近文档排序")).child(recent_sort);
         panel=panel.child(div().text_lg().child("最近使用")).child(div().flex().gap_2()
             .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
             .child(control("recent-on","最近启动",self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
@@ -912,6 +951,13 @@ impl Menu{
 }
 impl Render for Menu {
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let hint=if self.settings.boolean("SearchHint",false){self.settings.text("SearchHintText").unwrap_or_default()}else{"搜索程序、文件或设置".to_owned()};
+        if self.search_hint!=hint{
+            self.search_hint=hint.clone();let search=self.search.clone();
+            window.defer(cx,move|window,cx|search.update(cx,|state,cx|state.set_placeholder(hint,window,cx)));
+        }
+        let height:f32=window.bounds().size.height.into();
+        self.search_view_rows=((height-140.)/40.).floor().max(3.) as usize;
         let glass=self.settings.boolean("EnableGlass",true);
         if self.glass_state!=Some(glass){window.set_background_appearance(if glass{WindowBackgroundAppearance::Blurred}else{WindowBackgroundAppearance::Opaque});self.glass_state=Some(glass);}
         let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty()&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
@@ -919,9 +965,21 @@ impl Render for Menu {
         self.rows.borrow_mut().clear();
         let mut body=div().id("menu-body").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll();
         if searching{
-            let results=self.results(cx);
+            let sections=self.result_sections(cx);
+            let empty=sections.is_empty();
+            let mut index=0usize;
             let mut list=div().flex().flex_col().gap_1().p_2();
-            for (index,entry) in results.iter().enumerate(){
+            for section in sections{
+                let category=section.category;
+                let expanded=self.search_expanded==Some(category);
+                let mut heading=div().flex().items_center().justify_between().px_2().py_1().text_sm().child(category.label());
+                if section.total>section.entries.len()||expanded{
+                    heading=heading.child(control(format!("category-{category:?}"),if expanded{"收起".into()}else{format!("展开（{}）",section.total)},expanded,cx.listener(move|this,_,_,cx|{
+                        this.search_expanded=if expanded{None}else{Some(category)};this.selected=0;this.scroll.set_offset(point(px(0.),px(0.)));cx.notify();
+                    })));
+                }
+                list=list.child(heading);
+                for entry in &section.entries{
                 let target=entry.target.clone();let name=entry.name.clone();let selected=index==self.selected;
                 let id=format!("result-{index}-{}",entry.target);
                 let (focus,anchor)=self.row_focus(&id,0,RowAction::Search(entry.clone()),cx);
@@ -930,14 +988,15 @@ impl Render for Menu {
                 if let Some(path)=&entry.icon{row=row.child(img(path.clone()).size(px(26.)));}
                 row=row.child(div().flex_1().text_sm().child(name)).child(div().text_xs().text_color(rgb(0xb6cbd2)).child(match entry.kind{Kind::App=>"应用",Kind::File=>"文件",Kind::Setting=>"设置"}))
                     .on_click(cx.listener(move|this,_,_,cx|this.launch(&target,None,false,cx)));
-                list=list.child(row);
+                list=list.child(row);index+=1;
+                }
             }
             if self.searching{list=list.child("正在搜索 Windows 索引…");}
             if let Some(warning)=&self.search_warning{list=list.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
             if self.settings.boolean("SearchFiles",true)&&self.settings.boolean("MoreResults",true){
                 let query=query.clone();list=list.child(control("full-search","在 Windows 搜索中查看全部结果",false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
             }
-            if results.is_empty()&&!self.searching {list=list.child("没有匹配的应用或文件");}
+            if empty&&!self.searching {list=list.child("没有匹配的应用或文件");}
             body=body.child(list);
         }else{
             let inline_programs=self.inline_programs();

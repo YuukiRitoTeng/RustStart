@@ -209,11 +209,11 @@ pub fn children(roots:Vec<String>,settings:RuntimeSettings)->Result<Vec<Node>,St
     let modern=roots.first().is_some_and(|s|s.eq_ignore_ascii_case("shell:AppsFolder"));
     let key=roots.first().cloned().unwrap_or_default();
     if roots.len()==1&&folder_path(&FOLDERID_Recent).ok().is_some_and(|p|p==Path::new(&key)){
-        return recent_documents(Path::new(&key),settings.integer("MaxRecentDocuments",15));
+        return recent_documents(Path::new(&key),settings.integer("MaxRecentDocuments",15),settings.integer("SortRecentDocuments",0),settings.boolean("NumericSort",true));
     }
     list(&roots,false,modern,&settings,&key)
 }
-fn recent_documents(directory:&Path,maximum:i64)->Result<Vec<Node>,String>{
+fn recent_documents(directory:&Path,maximum:i64,sort:i64,numeric:bool)->Result<Vec<Node>,String>{
     // MenuContainer.cpp: recent links sorted by link write time; only files.
     if maximum<=0{return Ok(Vec::new());}
     let mut links=fs::read_dir(directory).map_err(|e|e.to_string())?.flatten()
@@ -222,16 +222,23 @@ fn recent_documents(directory:&Path,maximum:i64)->Result<Vec<Node>,String>{
     links.sort_by(|a,b|b.0.cmp(&a.0));
     let mut rows=Vec::new();
     for (_,path) in links{
-        if !shortcut_target(&path).is_some_and(|target|target.is_file()){continue;}
+        let Some(target)=shortcut_target(&path).filter(|target|target.is_file())else{continue;};
+        let extension=target.extension().map(|e|e.to_string_lossy().into_owned()).unwrap_or_default();
         let Ok(item)=parse(&path.to_string_lossy())else{continue;};
         let Some((program,icon,appid))=node(&item,false,false)else{continue;};
         if program.display_name.to_lowercase().ends_with(".lnk"){continue;}
         if let Some(item)=programs_tree::merge_programs([program],[],false,false).pop(){
-            rows.push(Node{item,icon,appid,folder_target:None});
+            rows.push((Node{item,icon,appid,folder_target:None},extension));
             if rows.len()>=maximum.min(1000)as usize{break;}
         }
     }
-    Ok(rows)
+    // The newest links are selected first, then displayed in the configured
+    // name/extension order; date mode preserves newest-first.
+    if sort!=2{rows.sort_by(|(a,ae),(b,be)|{
+        let by_ext=if sort==1{compare_names(ae,be,numeric)}else{std::cmp::Ordering::Equal};
+        by_ext.then_with(||compare_names(a.name(),b.name(),numeric))
+    });}
+    Ok(rows.into_iter().map(|(node,_)|node).collect())
 }
 pub fn path_search(query:&str,subword:bool,cancel:&std::sync::atomic::AtomicU64,request:u64)->Vec<Entry>{
     use std::sync::atomic::Ordering;

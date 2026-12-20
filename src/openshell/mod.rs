@@ -20,3 +20,4 @@ pub mod modern_settings;
 mod registry_policy;
 pub mod skin;
 pub mod cascade;
+pub mod search_groups;

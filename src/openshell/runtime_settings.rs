@@ -25,6 +25,11 @@ pub struct RuntimeSettings {
     #[serde(skip)] pub policy: BTreeMap<String,PolicyValue>,
 }
 
+/// SettingsUI.cpp links the Win7 and classic controls to a single value.
+const LINKS:[(&str,&str);4]=[("MaxRecentDocuments2","MaxRecentDocuments"),("SortRecentDocuments2","SortRecentDocuments"),("ControlPanelCategories2","ControlPanelCategories"),("ConfirmLogOff2","ConfirmLogOff")];
+pub fn canonical_setting(name:&str)->&str{
+    LINKS.iter().find(|(alias,_)|alias.eq_ignore_ascii_case(name)).map(|(_,master)|*master).unwrap_or(name)
+}
 fn declaration(name: &str) -> Option<&'static SettingDeclaration> {
     catalog::settings().iter().find(|s| s.name.eq_ignore_ascii_case(name) && s.kind!="GROUP" && s.kind!="RADIO")
 }
@@ -53,7 +58,7 @@ fn scalar_default(s:&SettingDeclaration)->Option<SettingValue> {
 
 impl RuntimeSettings {
     pub fn value(&self,name:&str)->Option<SettingValue> {
-        let s=declaration(name)?;
+        let s=declaration(canonical_setting(name))?;
         if !s.taskbar_visual() {
             match self.policy.get(&s.name){
                 Some(PolicyValue::LockedValue(v))=>return Some(v.clone()),
@@ -83,7 +88,7 @@ impl RuntimeSettings {
     pub fn integer(&self,name:&str,fallback:i64)->i64 {match self.value(name){Some(SettingValue::Int(v))=>v,_=>fallback}}
     pub fn text(&self,name:&str)->Option<String> {match self.value(name){Some(SettingValue::Text(v))=>Some(v),_=>None}}
     pub fn set(&mut self,name:&str,value:SettingValue)->Result<(),String> {
-        let s=declaration(name).ok_or_else(||format!("Unknown setting {name}"))?;
+        let s=declaration(canonical_setting(name)).ok_or_else(||format!("Unknown setting {name}"))?;
         if s.taskbar_visual() {return Err("任务栏及开始按钮外观设置不应用".into());}
         if self.locked(&s.name){return Err("此设置由 Windows 组策略锁定".into());}
         let correct=match s.kind.as_str() {
@@ -92,13 +97,14 @@ impl RuntimeSettings {
             _=>matches!(value,SettingValue::Text(_)),
         };
         if !correct {return Err(format!("设置 {} 类型不匹配",s.name));}
+        for (alias,master) in LINKS{if master==s.name{self.overrides.remove(alias);}}
         self.overrides.insert(s.name.clone(),value); Ok(())
     }
-    pub fn reset(&mut self,name:&str) {if let Some(s)=declaration(name){if !self.locked(&s.name){self.overrides.remove(&s.name);}}}
+    pub fn reset(&mut self,name:&str) {if let Some(s)=declaration(canonical_setting(name)){if !self.locked(&s.name){self.overrides.remove(&s.name);for (alias,master) in LINKS{if master==s.name{self.overrides.remove(alias);}}}}}
     pub fn frequent_visible(&self,identity:&str,last_used:u64)->bool{
         last_used>self.frequent_cleared_at&&self.frequent_hidden.get(identity).is_none_or(|t|last_used>*t)
     }
-    pub fn locked(&self,name:&str)->bool{declaration(name).is_some_and(|s|matches!(self.policy.get(&s.name),Some(PolicyValue::LockedDefault|PolicyValue::LockedValue(_))))}
+    pub fn locked(&self,name:&str)->bool{declaration(canonical_setting(name)).is_some_and(|s|matches!(self.policy.get(&s.name),Some(PolicyValue::LockedDefault|PolicyValue::LockedValue(_))))}
     pub fn enabled(&self,name:&str)->bool{self.enabled_depth(name,0)}
     fn enabled_depth(&self,name:&str,depth:usize)->bool{
         if depth>=32||self.locked(name){return false;}
@@ -181,14 +187,22 @@ impl RuntimeSettings {
 
 pub fn settings_path()->io::Result<PathBuf> {Ok(crate::config_dir()?.join("open-shell-settings.json"))}
 pub fn load()->io::Result<RuntimeSettings> {
-    let settings:RuntimeSettings=match fs::read(settings_path()?) {
+    let mut settings:RuntimeSettings=match fs::read(settings_path()?) {
         Ok(bytes)=>serde_json::from_slice(&bytes).map_err(io::Error::other)?,
         Err(e) if e.kind()==io::ErrorKind::NotFound=>RuntimeSettings::default(),
         Err(e)=>return Err(e),
     };
+    for (alias,master) in LINKS{if let Some(value)=settings.overrides.remove(alias){settings.overrides.entry(master.into()).or_insert(value);}}
     #[cfg(windows)]{
-        let mut settings=settings;
         settings.policy=super::registry_policy::read();
+        for (alias,master) in LINKS{
+            if let Some(value)=settings.policy.remove(alias){
+                let locked=matches!(&value,PolicyValue::LockedValue(_)|PolicyValue::LockedDefault);
+                if !settings.policy.contains_key(master)||locked&&matches!(settings.policy.get(master),Some(PolicyValue::Default(_))){
+                    settings.policy.insert(master.into(),value);
+                }
+            }
+        }
         return Ok(settings);
     }
     #[cfg(not(windows))]
@@ -204,6 +218,16 @@ pub fn save(settings:&RuntimeSettings)->io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test] fn linked_classic_and_win7_values_are_one_setting(){
+        let mut s=RuntimeSettings::default();
+        s.set("MaxRecentDocuments2",SettingValue::Int(8)).unwrap();
+        assert_eq!(s.integer("MaxRecentDocuments",0),8);
+        s.set("MaxRecentDocuments",SettingValue::Int(12)).unwrap();
+        assert_eq!(s.integer("MaxRecentDocuments2",0),12);
+        s.policy.insert("MaxRecentDocuments".into(),PolicyValue::LockedValue(SettingValue::Int(4)));
+        assert!(s.set("MaxRecentDocuments2",SettingValue::Int(20)).is_err());
+        assert_eq!(s.integer("MaxRecentDocuments2",0),4);
+    }
     #[test] fn local_mfu_removal_allows_future_use(){
         let mut s=RuntimeSettings::default();
         s.frequent_hidden.insert("APP:x".into(),100);

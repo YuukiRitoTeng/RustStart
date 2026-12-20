@@ -2,7 +2,8 @@
 //! GPUI; the UIA thread only reads accessibility state. No Explorer mutation,
 //! DLL injection, registry change, taskbar region, or taskbar window styling.
 use async_channel::{Receiver, Sender};
-use ruststart::trigger::{LWIN, RWIN, WinTap, Bounds, menu_bounds};
+use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Bounds, menu_bounds};
+use ruststart::openshell::runtime_settings::RuntimeSettings;
 use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
 use windows::{core::w, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
 
@@ -11,7 +12,7 @@ const INJECTED_MARK: usize = 0x5253_5452;
 const HIT_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Dismiss, Instance(InstanceAction) }
+pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Trigger(Trigger,u32), Dismiss, Instance(InstanceAction) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum InstanceAction { Toggle=1, Open=2, Settings=3, Reload=4, Exit=5 }
 const INSTANCE_MSG:u32=WM_APP+0x521;
@@ -48,13 +49,39 @@ impl Drop for InstanceEndpoint{
 }
 #[derive(Clone, Copy)]
 struct StartHit { taskbar: usize, taskbar_bounds: RECT, start_bounds: RECT, sampled: POINT, observed: Instant }
-struct Shared { active: AtomicBool, stopping: AtomicBool, replace_win:AtomicBool, replace_click:AtomicBool, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
-struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<StartHit> }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Trigger{Win=0,ShiftWin=1,Click=2,ShiftClick=3,Middle=4,Hover=5}
+impl Trigger{
+    pub fn setting(self)->&'static str{match self{Self::Win=>"WinKey",Self::ShiftWin=>"ShiftWin",Self::Click=>"MouseClick",Self::ShiftClick=>"ShiftClick",Self::Middle=>"MiddleClick",Self::Hover=>"Hover"}}
+    pub fn command(self)->&'static str{match self{Self::Win=>"WinKeyCommand",Self::ShiftWin=>"ShiftWinCommand",Self::Click=>"MouseClickCommand",Self::ShiftClick=>"ShiftClickCommand",Self::Middle=>"MiddleClickCommand",Self::Hover=>"HoverCommand"}}
+    fn default_mode(self)->i64{match self{Self::Win|Self::Click=>1,Self::ShiftWin|Self::ShiftClick=>2,Self::Middle|Self::Hover=>0}}
+    fn should_capture(self,mode:u32)->bool{
+        // Both opens conflicting shell surfaces on current Windows. Fail
+        // open for unknown/legacy modes. Middle=0 means leave native alone.
+        match mode{
+            0=>!matches!(self,Self::Middle|Self::Hover),1|3=>true,2=>matches!(self,Self::Middle|Self::Hover),5=>self==Self::Win,_=>false,
+        }
+    }
+}
+fn trigger_config(settings:&RuntimeSettings)->u32{
+    [Trigger::Win,Trigger::ShiftWin,Trigger::Click,Trigger::ShiftClick,Trigger::Middle,Trigger::Hover].into_iter().fold(0,|bits,t|{
+        let mode=settings.integer(t.setting(),t.default_mode());
+        let mode=if (0..=5).contains(&mode){mode as u32}else{2};
+        bits|(mode<<(t as u32*3))
+    })
+}
+struct Captured{hit:StartHit,trigger:Trigger,mode:u32}
+struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
+impl Shared{fn mode(&self,trigger:Trigger)->u32{(self.triggers.load(Ordering::Acquire)>>(trigger as u32*3))&7}}
+struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<Captured> }
+fn send_trigger(state:&State,trigger:Trigger,mode:u32,anchor:Option<(i32,i32)>){
+    match mode{0=>{},1=>{let _=state.events.try_send(HookEvent::Toggle(anchor));},_=>{let _=state.events.try_send(HookEvent::Trigger(trigger,mode));}}
+}
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
 pub struct HookSession { shared: Arc<Shared>, mutex: HANDLE }
 impl HookSession {
-    pub fn start(menu: HWND,replace_win:bool,replace_click:bool) -> Result<(Self, Receiver<HookEvent>), String> {
+    pub fn start(menu: HWND,settings:&RuntimeSettings) -> Result<(Self, Receiver<HookEvent>), String> {
         if menu.0.is_null() || !unsafe { IsWindow(Some(menu)) }.as_bool() { return Err("开始菜单窗口尚未就绪，保留原生开始菜单".into()); }
         // Session-local, and only for replacement mode. A second preview is harmless.
         let mutex = unsafe { CreateMutexW(None, false, w!("Local\\RustStart.StartIntegration.v1")) }.map_err(|e| e.to_string())?;
@@ -63,7 +90,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), replace_win:AtomicBool::new(replace_win), replace_click:AtomicBool::new(replace_click), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -75,9 +102,9 @@ impl HookSession {
         }
         Ok((Self { shared, mutex }, rx))
     }
-    pub fn configure(&self,replace_win:bool,replace_click:bool) {
-        self.shared.replace_win.store(replace_win,Ordering::Release);
-        self.shared.replace_click.store(replace_click,Ordering::Release);
+    pub fn configure(&self,settings:&RuntimeSettings) {
+        self.shared.triggers.store(trigger_config(settings),Ordering::Release);
+        self.shared.hover_delay.store(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32,Ordering::Release);
     }
     pub fn active(&self) -> bool { self.shared.active.load(Ordering::Acquire) }
     pub fn hwnd(&self) -> HWND { HWND(self.shared.menu as *mut _) }
@@ -135,9 +162,10 @@ fn hook_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
     if !shared.stopping.load(Ordering::Acquire) { let _ = tx.try_send(HookEvent::Failed("接管线程退出，已恢复原生开始菜单".into())); }
 }
 
-fn modifier_down() -> bool {
-    [VK_CONTROL, VK_SHIFT, VK_MENU].iter().any(|vk| unsafe { GetAsyncKeyState(vk.0 as i32) } < 0)
-}
+fn ctrl_alt_down()->bool{[VK_CONTROL,VK_MENU].iter().any(|vk|unsafe{GetAsyncKeyState(vk.0 as i32)}<0)}
+fn shift_down()->bool{(unsafe{GetAsyncKeyState(VK_SHIFT.0 as i32)})<0}
+fn modifier_down()->bool{ctrl_alt_down()||shift_down()}
+fn win_down()->bool{[VK_LWIN,VK_RWIN].iter().any(|vk|unsafe{GetAsyncKeyState(vk.0 as i32)}<0)}
 fn extra_win_down(vk: u32) -> bool {
     let other = if vk == LWIN { VK_RWIN } else { VK_LWIN };
     (unsafe { GetAsyncKeyState(other.0 as i32) }) < 0
@@ -176,16 +204,19 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
             match wp.0 as u32 {
                 WM_KEYDOWN | WM_SYSKEYDOWN => {
                     let vk = event.vkCode;
-                    state.key.key_down(vk,event.time, matches!(vk,LWIN|RWIN) && (modifier_down() || extra_win_down(vk)));
+                    state.key.key_down_with_shift(vk,event.time,matches!(vk,LWIN|RWIN)&&(ctrl_alt_down()||extra_win_down(vk)),shift_down());
                     // Esc belongs to GPUI, so it can close a context menu or
                     // submenu first. Every physical key transition is forwarded.
                     false
                 }
                 WM_KEYUP | WM_SYSKEYUP => {
                     let vk = event.vkCode;
-                    if state.key.key_up(vk,event.time) && state.shared.replace_win.load(Ordering::Acquire) && !modifier_down() && !extra_win_down(vk) && replace_release(vk) {
-                        let _ = state.events.try_send(HookEvent::Toggle(None)); true
-                    } else { false }
+                    let Some(tap)=state.key.key_up_tap(vk,event.time)else{return false;};
+                    let trigger=if tap==Tap::Shift{Trigger::ShiftWin}else{Trigger::Win};
+                    let mode=state.shared.mode(trigger);
+                    if trigger.should_capture(mode)&&!ctrl_alt_down()&&shift_down()==(tap==Tap::Shift)&&!extra_win_down(vk)&&replace_release(vk){
+                        send_trigger(state,trigger,mode,None);true
+                    }else{false}
                 }
                 _ => false,
             }
@@ -219,7 +250,7 @@ fn hit_geometry_valid(h: StartHit, pt: POINT) -> bool {
 }
 fn recent_start(shared: &Shared, pt: POINT) -> Option<StartHit> {
     let guard = shared.hit.try_lock().ok()?; let hit = (*guard)?; drop(guard);
-    if hit.observed.elapsed() > HIT_TTL || (pt.x as i64 - hit.sampled.x as i64).abs() > 12 || (pt.y as i64-hit.sampled.y as i64).abs() > 12 { return None; }
+    if hit.observed.elapsed() > HIT_TTL { return None; }
     hit_geometry_valid(hit,pt).then_some(hit)
 }
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -231,21 +262,25 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
             let Some(state) = slot.as_mut() else { return false; };
             let msg = wp.0 as u32;
             if event.flags & 1 != 0 { state.key.cancel(); return false; } // LLMHF_INJECTED
-            if msg == WM_LBUTTONUP {
-                if let Some(captured) = state.captured.take() {
-                    if live(state) && !modifier_down() && hit_geometry_valid(captured,event.pt) {
-                        let _ = state.events.try_send(HookEvent::Toggle(Some((event.pt.x,event.pt.y))));
+            if matches!(msg,WM_LBUTTONUP|WM_MBUTTONUP){
+                let matching=state.captured.as_ref().is_some_and(|c|(c.trigger==Trigger::Middle)==(msg==WM_MBUTTONUP));
+                if matching{
+                    let captured=state.captured.take().unwrap();
+                    let correct_shift=shift_down()==(captured.trigger==Trigger::ShiftClick);
+                    if live(state)&&!ctrl_alt_down()&&!win_down()&&correct_shift&&hit_geometry_valid(captured.hit,event.pt){
+                        send_trigger(state,captured.trigger,captured.mode,Some((event.pt.x,event.pt.y)));
                     }
-                    return true; // match the previously consumed down; no stray up
+                    return true; // match the previously consumed down
                 }
                 return false;
             }
             if !live(state) { return false; }
             if matches!(msg, WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN|WM_MOUSEWHEEL|WM_MOUSEHWHEEL) { state.key.cancel(); }
-            if msg == WM_LBUTTONDOWN {
-                state.captured = None;
-                if state.shared.replace_click.load(Ordering::Acquire) && !modifier_down() && unsafe { GetAsyncKeyState(VK_LWIN.0 as i32) } >= 0 && unsafe { GetAsyncKeyState(VK_RWIN.0 as i32) } >= 0 {
-                    if let Some(hit) = recent_start(&state.shared,event.pt) { state.captured=Some(hit); return true; }
+            if matches!(msg,WM_LBUTTONDOWN|WM_MBUTTONDOWN)&&state.captured.is_none()&&!ctrl_alt_down()&&!win_down(){
+                let trigger=if msg==WM_MBUTTONDOWN{Trigger::Middle}else if shift_down(){Trigger::ShiftClick}else{Trigger::Click};
+                let mode=state.shared.mode(trigger);
+                if !(trigger==Trigger::Middle&&shift_down())&&trigger.should_capture(mode){
+                    if let Some(hit)=recent_start(&state.shared,event.pt){state.captured=Some(Captured{hit,trigger,mode});return true;}
                 }
             }
             if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN) && unsafe { IsWindowVisible(menu_hwnd(&state.shared)) }.as_bool() && !in_menu_group(&state.shared,event.pt) {
@@ -285,10 +320,31 @@ fn uia_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
     {
         let uia: windows::core::Result<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER) };
         match uia {
-            Ok(uia) => while !shared.stopping.load(Ordering::Acquire) {
+            Ok(uia) => {
+            let mut hover:Option<(usize,RECT,u32,Instant,bool)>=None;
+            while !shared.stopping.load(Ordering::Acquire) {
                 let sampled = if shared.active.load(Ordering::Acquire) { uia_hit(&uia) } else { None };
                 if let Ok(mut hit) = shared.hit.lock() { *hit = sampled; }
+                let mode=shared.mode(Trigger::Hover);
+                if mode==0||mode>3{hover=None;}
+                else if let Some(sample)=sampled{
+                    if !hover.as_ref().is_some_and(|(bar,bounds,m,_,_)|*bar==sample.taskbar&&*bounds==sample.start_bounds&&*m==mode){
+                        hover=Some((sample.taskbar,sample.start_bounds,mode,Instant::now(),false));
+                    }
+                    if let Some((_,_,_,started,fired))=&mut hover{
+                        if modifier_down()||win_down()||[VK_LBUTTON,VK_RBUTTON,VK_MBUTTON].iter().any(|vk|unsafe{GetAsyncKeyState(vk.0 as i32)}<0){*fired=true;}
+                        if !*fired&&started.elapsed()>=Duration::from_millis(u64::from(shared.hover_delay.load(Ordering::Acquire))){
+                            *fired=true;
+                            // Entering an already-open menu must never toggle it shut.
+                            if !unsafe{IsWindowVisible(menu_hwnd(&shared))}.as_bool(){
+                                let event=if mode==1{HookEvent::Toggle(Some((sample.sampled.x,sample.sampled.y)))}else{HookEvent::Trigger(Trigger::Hover,mode)};
+                                let _=tx.try_send(event);
+                            }
+                        }
+                    }
+                }else{hover=None;}
                 thread::sleep(Duration::from_millis(100));
+            }
             },
             Err(e) => { let _ = tx.try_send(HookEvent::Warning(format!("UI Automation 不可用，点击使用原生开始菜单：{e}"))); }
         }
@@ -327,6 +383,16 @@ pub fn native_start()->bool{
 #[cfg(test)]
 mod instance_tests{
     use super::*;
+    #[test]
+    fn default_triggers_do_not_change_shift_middle_or_other_shortcuts(){
+        let settings=RuntimeSettings::default();let bits=trigger_config(&settings);
+        for trigger in [Trigger::Win,Trigger::ShiftWin,Trigger::Click,Trigger::ShiftClick,Trigger::Middle,Trigger::Hover]{
+            let mode=(bits>>(trigger as u32*3))&7;
+            assert_eq!(trigger.should_capture(mode),matches!(trigger,Trigger::Win|Trigger::Click));
+        }
+        assert!(Trigger::Win.should_capture(0));assert!(!Trigger::Win.should_capture(2));
+        assert!(Trigger::ShiftWin.should_capture(1));assert!(!Trigger::ShiftWin.should_capture(4));
+    }
     #[test]
     fn message_only_endpoint_reuses_current_instance(){
         let endpoint=InstanceEndpoint::start().unwrap();

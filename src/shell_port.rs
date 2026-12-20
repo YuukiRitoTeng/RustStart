@@ -465,6 +465,11 @@ pub fn run_dialog()->Result<(),String>{
     let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
     result(unsafe{shell.FileRun()})
 }
+pub fn toggle_desktop()->Result<(),String>{
+    let _apartment=Apartment::new()?;
+    let shell:IShellDispatch=result(unsafe{CoCreateInstance(&Shell,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)})?;
+    result(unsafe{shell.ToggleDesktop()})
+}
 pub fn execute_command(command:&str)->Result<(),String>{
     let command=command.trim();
     if command.is_empty(){return Err("自定义命令为空".into());}

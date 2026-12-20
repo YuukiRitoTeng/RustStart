@@ -1,6 +1,6 @@
 //! GPUI Start menu driven by the migrated Open-Shell model. Native taskbar
 //! windows are never restyled or reparented.
-use crate::{hooks::{self,HookEvent,HookSession,InstanceAction},platform,shell_port::{self,Catalog,Node,JumpEntry,JumpKind,JumpEdit}};
+use crate::{hooks::{self,HookEvent,HookSession,InstanceAction,Trigger},platform,shell_port::{self,Catalog,Node,JumpEntry,JumpKind,JumpEdit}};
 use gpui_kit::{component::input::{Input,InputEvent,InputState},base::input::{Textarea,TextareaState},prelude::*,*};
 use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
@@ -122,9 +122,9 @@ impl Menu{
         let (settings,save_allowed,error)=match runtime_settings::load(){
             Ok(s)=>(s,true,None),Err(e)=>(RuntimeSettings::default(),false,Some(format!("设置读取失败，保留原文件：{e}"))),
         };
-        let (hook,hook_status)=if replace{
+        let (hook,hook_status)=if replace&&save_allowed{
             let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
-            match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(|hwnd|HookSession::start(hwnd,settings.integer("WinKey",1)==1,settings.integer("MouseClick",1)==1)){
+            match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(|hwnd|HookSession::start(hwnd,&settings)){
                 Ok((session,events))=>{
                     cx.spawn_in(window,async move|this,cx|{
                         while let Ok(event)=events.recv().await{
@@ -168,6 +168,17 @@ impl Menu{
             HookEvent::Failed(e)=>{self.hook_status=Some(e);self.hook.take();}
             HookEvent::Warning(e)=>self.hook_status=Some(e),
             HookEvent::Dismiss=>{self.close_popups_from(0,cx);self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
+            HookEvent::Trigger(trigger,mode)=>{
+                self.close_popups_from(0,cx);
+                if let Some(h)=&self.hook{h.dismiss();}
+                let result=match mode{
+                    2=>if hooks::native_start(){Ok(())}else{Err("系统开始菜单未能唤起".into())},
+                    3=>shell_port::execute_command(&self.settings.text(trigger.command()).unwrap_or_default()),
+                    5=>shell_port::toggle_desktop(),
+                    _=>Ok(()),
+                };
+                if let Err(e)=result{self.error=Some(e.clone());crate::lifecycle::report(&e);}
+            }
             HookEvent::Toggle(anchor)=>{
                 self.close_popups_from(0,cx);
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
@@ -201,7 +212,7 @@ impl Menu{
             InstanceAction::Reload=>{
                 match runtime_settings::load(){
                     Ok(settings)=>{self.settings=settings;self.save_allowed=true;self.update_theme();
-                        if let Some(h)=&self.hook{h.configure(self.settings.integer("WinKey",1)==1,self.settings.integer("MouseClick",1)==1);}
+                        if let Some(h)=&self.hook{h.configure(&self.settings);}
                         self.refresh(cx);
                     }
                     Err(e)=>{self.error=Some(e.to_string());self.save_allowed=false;}
@@ -785,7 +796,7 @@ impl Menu{
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
         match self.settings.set(key,value){Ok(())=>{
             if key.starts_with("Skin")||key=="MenuStyle"{self.update_theme();}
-            if let Some(h)=&self.hook{h.configure(self.settings.integer("WinKey",1)==1,self.settings.integer("MouseClick",1)==1);}
+            if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
         },Err(e)=>self.error=Some(e)}
         cx.notify();
@@ -806,12 +817,30 @@ impl Menu{
         }
         panel=panel.child(div().text_lg().child("触发设置"));
 
-        for (key,label) in [("WinKey","Win 单键"),("MouseClick","开始按钮左键")] {
-            let classic=self.settings.integer(key,1)==1;
-            panel=panel.child(div().flex().items_center().justify_between().child(label)
-                .child(div().flex().gap_2()
-                    .child(control(format!("{key}-rust"),"RustStart",classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(1),cx))))
-                    .child(control(format!("{key}-native"),"Windows",!classic,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(2),cx))))));
+        for (trigger,label) in [(Trigger::Win,"Win 单键"),(Trigger::ShiftWin,"Shift + Win 单独按键"),(Trigger::Click,"开始按钮左键"),(Trigger::ShiftClick,"Shift + 开始按钮左键"),(Trigger::Middle,"开始按钮中键"),(Trigger::Hover,"开始按钮悬停")] {
+            let key=trigger.setting();let mode=self.settings.integer(key,2);let command=trigger.command();
+            let mut choices=div().flex().flex_wrap().gap_1();
+            for (value,name) in [(0,"无操作"),(1,"RustStart"),(2,"Windows"),(3,"执行命令"),(5,"显示桌面")]{
+                if value==5&&trigger!=Trigger::Win{continue;}
+                choices=choices.child(control(format!("{key}-{value}"),name,mode==value,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(value),cx))));
+            }
+            panel=panel.child(div().flex().flex_col().gap_1().child(label).child(choices));
+            if mode==3{
+                let value=self.settings.text(command).unwrap_or_default();
+                panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().overflow_hidden().child(value))
+                    .child(control(format!("{command}-edit"),"编辑命令",false,cx.listener(move|this,_,window,cx|{
+                        let value=this.settings.text(command).unwrap_or_default();let input=cx.new(|cx|InputState::new(window,cx));
+                        input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                        this.navigate(Page::EditSetting(command.into(),format!("{label}命令"),input),cx);
+                    }))));
+            }
+        }
+        if self.settings.integer("Hover",0)!=0{
+            let delay=self.settings.integer("StartHoverDelay",1000).clamp(100,10000);
+            panel=panel.child(div().flex().items_center().justify_between().child("鼠标悬停延时").child(div().flex().items_center().gap_1()
+                .child(control("start-hover-less","−",false,cx.listener(move|this,_,_,cx|this.set("StartHoverDelay",SettingValue::Int((delay-100).max(100)),cx))))
+                .child(format!("{delay} ms"))
+                .child(control("start-hover-more","+",false,cx.listener(move|this,_,_,cx|this.set("StartHoverDelay",SettingValue::Int((delay+100).min(10000)),cx))))));
         }
         panel=panel.child(div().text_lg().child("系统集成（仅当前用户）"));
         for (key,label,enabled) in [("autorun","登录时启动",crate::lifecycle::autostart_enabled()),("pin-context","资源管理器右键固定",crate::lifecycle::pin_menu_enabled())]{
@@ -942,7 +971,7 @@ impl Menu{
             this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
         }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
             match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;this.update_theme();
-                if let Some(h)=&this.hook{h.configure(this.settings.integer("WinKey",1)==1,this.settings.integer("MouseClick",1)==1);}
+                if let Some(h)=&this.hook{h.configure(&this.settings);}
                 this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
         }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
             for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
@@ -1100,7 +1129,7 @@ impl Render for Menu {
                                         if !this.save_allowed{this.error=Some("当前配置文件无效，请先备份并修复原配置文件".into());cx.notify();return;}
                                         match runtime_settings::save(&settings){
                                             Ok(())=>{this.settings=settings;this.error=None;this.backup_notice=Some(format!("已导入，忽略 {ignored} 个不适用或无效设置"));
-                                                if let Some(h)=&this.hook{h.configure(this.settings.integer("WinKey",1)==1,this.settings.integer("MouseClick",1)==1);}
+                                                if let Some(h)=&this.hook{h.configure(&this.settings);}
                                                 this.refresh(cx);}
                                             Err(e)=>this.error=Some(format!("无法保存导入的设置：{e}")),
                                         }

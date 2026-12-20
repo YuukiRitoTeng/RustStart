@@ -5,9 +5,13 @@ pub const LWIN: u32 = 0x5b;
 pub const RWIN: u32 = 0x5c;
 pub const MAX_TAP_MS: u32 = 1500;
 
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Tap { Plain, Shift }
+fn is_shift(vk:u32)->bool{matches!(vk,0x10|0xa0|0xa1)}
+
 pub struct WinTap {
     pressed: [bool; 256],
-    candidate: Option<(u32, u32)>,
+    candidate: Option<(u32, u32, Tap)>,
 }
 impl Default for WinTap {
     fn default() -> Self { Self { pressed: [false; 256], candidate: None } }
@@ -15,23 +19,36 @@ impl Default for WinTap {
 impl WinTap {
     fn win(vk: u32) -> bool { matches!(vk, LWIN | RWIN) }
     pub fn key_down(&mut self, vk: u32, time: u32, other_modifier_held: bool) {
+        self.key_down_with_shift(vk,time,other_modifier_held,false);
+    }
+    /// Shift+Win is a separate explicitly configurable Start gesture. Shift
+    /// must predate Win; pressing Shift after Win is not an isolated tap.
+    pub fn key_down_with_shift(&mut self,vk:u32,time:u32,other_modifier_held:bool,shift_held:bool){
         let Ok(i) = usize::try_from(vk) else { self.cancel(); return; };
         if i >= self.pressed.len() { self.cancel(); return; }
-        if !Self::win(vk) { self.cancel(); }
-        if self.pressed[i] { return; } // auto-repeat never creates a new candidate
+        if self.pressed[i] { return; }
+        if !Self::win(vk) {self.cancel();}
         if Self::win(vk) {
-            self.candidate = if !other_modifier_held && !self.pressed.iter().any(|p| *p) { Some((vk, time)) } else { None };
+            let clear=self.pressed.iter().enumerate().all(|(key,pressed)| !*pressed||(shift_held&&is_shift(key as u32)));
+            self.candidate=(!other_modifier_held&&clear).then_some((vk,time,if shift_held{Tap::Shift}else{Tap::Plain}));
         }
-        self.pressed[i] = true;
+        self.pressed[i]=true;
     }
     pub fn key_up(&mut self, vk: u32, time: u32) -> bool {
-        let Ok(i) = usize::try_from(vk) else { self.cancel(); return false; };
-        if i >= self.pressed.len() { self.cancel(); return false; }
-        let was_pressed = self.pressed[i];
-        self.pressed[i] = false;
-        if !Self::win(vk) { return false; }
-        let candidate = self.candidate.take();
-        was_pressed && candidate.is_some_and(|(key, started)| key == vk && time.wrapping_sub(started) <= MAX_TAP_MS) && !self.pressed.iter().any(|p| *p)
+        self.key_up_tap(vk,time)==Some(Tap::Plain)
+    }
+    pub fn key_up_tap(&mut self,vk:u32,time:u32)->Option<Tap>{
+        let Ok(i) = usize::try_from(vk) else { self.cancel(); return None; };
+        if i >= self.pressed.len() { self.cancel(); return None; }
+        let was_pressed=self.pressed[i];
+        self.pressed[i]=false;
+        if !Self::win(vk){
+            if is_shift(vk)&&self.candidate.is_some_and(|(_,_,tap)|tap==Tap::Shift){self.cancel();}
+            return None;
+        }
+        let (key,started,tap)=self.candidate.take()?;
+        let clear=self.pressed.iter().enumerate().all(|(key,pressed)| !*pressed||(tap==Tap::Shift&&is_shift(key as u32)));
+        (was_pressed&&key==vk&&time.wrapping_sub(started)<=MAX_TAP_MS&&clear).then_some(tap)
     }
     /// Used for injected input, mouse activity and any ambiguous event.
     pub fn cancel(&mut self) { self.candidate = None; }
@@ -84,6 +101,37 @@ mod tests {
         state.key_down(LWIN, 4, false);
         state.key_up(0x45, 5);
         assert!(!state.key_up(LWIN, 6));
+    }
+    #[test]
+    fn shift_win_never_consumes_snipping_or_other_chords(){
+        for shift in [0x10,0xa0,0xa1]{
+            let mut state=WinTap::default();
+            state.key_down_with_shift(shift,1,false,false);
+            state.key_down_with_shift(LWIN,2,false,true);
+            assert_eq!(state.key_up_tap(LWIN,3),Some(Tap::Shift));
+            assert!(state.key_up_tap(shift,4).is_none());
+            state.key_down_with_shift(shift,5,false,false);
+            state.key_down_with_shift(RWIN,6,false,true);
+            state.key_down_with_shift(0x53,7,false,true);
+            state.key_up_tap(0x53,8);
+            assert!(state.key_up_tap(RWIN,9).is_none());
+            state.key_up_tap(shift,10);
+            state.key_down_with_shift(LWIN,11,false,false);
+            state.key_down_with_shift(shift,12,false,false);
+            assert!(state.key_up_tap(LWIN,13).is_none());
+            state.key_up_tap(shift,14);
+        }
+    }
+    #[test]
+    fn shifted_gesture_requires_no_other_keys_and_shift_held_until_win_release(){
+        let mut state=WinTap::default();
+        state.key_down_with_shift(0xa0,1,false,false);
+        state.key_down_with_shift(LWIN,2,false,true);
+        state.key_up_tap(0xa0,3);
+        assert!(state.key_up_tap(LWIN,4).is_none());
+        state.key_down_with_shift(0xa0,5,false,false);
+        state.key_down_with_shift(RWIN,6,true,true);
+        assert!(state.key_up_tap(RWIN,7).is_none());
     }
     #[test]
     fn dual_win_and_long_press_fail_open() {

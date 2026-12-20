@@ -70,7 +70,7 @@ pub fn load(settings:&RuntimeSettings)->Result<Theme,String>{
         if let Some(id)=skin::variation_id(&body,&variation).filter(|id|*id>1){
             let file=path.with_file_name(format!("{id}.txt"));
             let extra=decode(&fs::read(file).map_err(|e|e.to_string())?)?;
-            body.push('\n');body.push_str(&extra);
+            body.push_str("\n[TRUE]\n");body.push_str(&extra);
         }
     }else{
         if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("skin")||s.eq_ignore_ascii_case("skin7")){return Err("仅支持 .skin、.skin7 和文本皮肤".into());}
@@ -78,17 +78,31 @@ pub fn load(settings:&RuntimeSettings)->Result<Theme,String>{
         let loaded=resource.as_ref().unwrap();
         body=loaded.text(1)?;
         if let Some(id)=skin::variation_id(&body,&variation).filter(|id|*id>1){
-            let extra=loaded.text(id)?;body.push('\n');body.push_str(&extra);
+            let extra=loaded.text(id)?;body.push_str("\n[TRUE]\n");body.push_str(&extra);
         }
     }
-    let two_columns=settings.style()!=MenuStyle::Classic1;
-    let mut theme=skin::theme(&body,&options,two_columns);
-    let values=skin::effective_settings(&body,&options,two_columns);
-    let load_bitmap=|id|match &resource{
-        Some(resource)=>resource.bitmap(id),
-        None=>{
-            let bmp=path.with_file_name(format!("{id}.bmp"));
-            if bmp.exists(){decode_dib(&read_image(&bmp)?)}else{decode_png(&read_image(&path.with_file_name(format!("{id}.png")))?)}
+    let mut flags=Vec::new();
+    if settings.style()==MenuStyle::Classic2{flags.push("TWO_COLUMNS");}
+    if settings.integer("SearchBox",1)!=0{flags.push("SEARCHBOX");}
+    let evaluated=skin::evaluate(&body,&options,&flags);
+    let mut theme=skin::theme_from_settings(&evaluated.settings);
+    let values=evaluated.settings;
+    let load_bitmap=|value:&str|{
+        if let Some(index)=value.strip_prefix('@'){
+            let index=index.parse::<usize>().map_err(|e|e.to_string())?;
+            let file=evaluated.images.get(index).ok_or("不存在的皮肤图片选项")?;
+            let mut file=PathBuf::from(crate::shell_port::expand_environment(file)?);
+            if file.is_relative(){file=path.parent().unwrap_or(Path::new(".")).join(file);}
+            let bytes=read_image(&file)?;
+            return if bytes.starts_with(b"BM"){decode_dib(&bytes)}else{decode_png(&bytes)};
+        }
+        let id=value.parse::<u16>().map_err(|e|e.to_string())?;
+        match &resource{
+            Some(resource)=>resource.bitmap(id),
+            None=>{
+                let bmp=path.with_file_name(format!("{id}.bmp"));
+                if bmp.exists(){decode_dib(&read_image(&bmp)?)}else{decode_png(&read_image(&path.with_file_name(format!("{id}.png")))?)}
+            }
         }
     };
     theme.main_bitmap=background(&values,"Main_bitmap","Main_background","Main_opacity",theme.main,&load_bitmap)?;
@@ -115,13 +129,13 @@ fn color(value:&str)->Option<[u8;4]>{
     if !matches!(hex.len(),6|8){return None;}
     Some([(number>>16)as u8,(number>>8)as u8,number as u8,if hex.len()==8{(number>>24)as u8}else{255}])
 }
-fn background(settings:&SettingsText,name:&str,base:&str,opacity:&str,fallback:u32,load:&impl Fn(u16)->Result<Raster,String>)->Result<Option<Background>,String>{
+fn background(settings:&SettingsText,name:&str,base:&str,opacity:&str,fallback:u32,load:&impl Fn(&str)->Result<Raster,String>)->Result<Option<Background>,String>{
     let first=|key:&str|settings.find(key).and_then(|value|tokens(value,", \t").into_iter().next());
     let value=first(name).unwrap_or_default();
     let mask=first(&format!("{name}_mask")).unwrap_or_default();
-    let id=|value:&str|value.parse::<u16>().ok().filter(|id|*id!=0);
-    let mut raster=if let Some(id)=id(&value){Some(load(id)?)}else{None};
-    let mask_raster=if let Some(id)=id(&mask){Some(load(id)?)}else if let (Some(c),Some(r))=(color(&mask),&raster){Some(Raster::solid(r.width,r.height,c)?)}else{None};
+    let is_bitmap=|value:&str|value.strip_prefix('@').is_some_and(|id|id.parse::<usize>().is_ok())||value.parse::<u16>().is_ok_and(|id|id!=0);
+    let mut raster=if is_bitmap(&value){Some(load(&value)?)}else{None};
+    let mask_raster=if is_bitmap(&mask){Some(load(&mask)?)}else if let (Some(c),Some(r))=(color(&mask),&raster){Some(Raster::solid(r.width,r.height,c)?)}else{None};
     if raster.is_none()&&mask_raster.is_none(){return Ok(None);}
     let rgb=[(fallback>>16)as u8,(fallback>>8)as u8,fallback as u8,255];
     if let Some(mask)=&mask_raster{

@@ -1222,7 +1222,7 @@ impl Render for Menu {
                 Page::Customize(key,editor)=>{
                     let key=key.clone();let editor=editor.clone();
                     body=body.child(div().p_3().flex().flex_col().gap_2()
-                        .child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤 OPTION 选项（名称=1/0，每行一项）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
+                        .child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
                         .child(Textarea::new(&editor))
                         .child(control("apply-layout","应用菜单",true,cx.listener(move|this,_,_,cx|{
                             let text=editor.read(cx).value().to_string();

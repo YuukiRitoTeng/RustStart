@@ -263,7 +263,7 @@ pub fn path_search(query:&str,subword:bool,cancel:&std::sync::atomic::AtomicU64,
     }
     out
 }
-fn expand_environment(value:&str)->Result<String,String>{
+pub(crate) fn expand_environment(value:&str)->Result<String,String>{
     use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
     let input=wide(value);
     let count=unsafe{ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()),None)}as usize;

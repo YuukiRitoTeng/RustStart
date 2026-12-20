@@ -17,7 +17,7 @@ pub mod new_programs;
 pub mod modern_settings;
 
 #[cfg(windows)]
-mod registry_policy;
+pub mod registry_policy;
 pub mod skin;
 pub mod cascade;
 pub mod search_groups;

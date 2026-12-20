@@ -37,7 +37,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体作用域、布尔/单选组/数字/文本/颜色/自定义 PNG 和 BMP 图片选项、颜色、字体和边距；主菜单、搜索、跳转列表、级联子菜单的位图背景（24/32 位 DIB、PNG）、颜色遮罩、3/6 段缩放和缓存，以及菜单打开、子菜单、命令及拖放声音（系统别名或 WAV）已接入；源系统色/Immersive 调色板及回退链、DPI/触摸/搜索条件标志已接入（跨屏 DPI 变化重新解析）；图章/纹理/状态精灵、实时主题变化、原生区域、完整 DPI 缩放/动画与精确尺寸仍待移植（开始按钮 hover 声音不做） |
 | StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc、菜单方向/Home/End、Shift+F10，GPUI 焦点、Button 无障碍角色及名称；屏幕阅读器真实交互、触摸待验证/移植 |
 | StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 继承可回退的独立钩子，增加各入口原生/替代配置、显式原生菜单回退和工作区几何；原项目 Win/Shift+Win 独立手势、左键/Shift+左键、中键、悬停与自定义命令模式已接入（默认只接管 Win 单键、开始按钮左键；不拦截其他组合键）；Both 旧式双菜单模式保留值并原生放行，源 CSMHotkey/WSMHotkey 编码、独立线程 RegisterHotKey、自定义热键设置与冲突失败放行已接入（默认未绑定，不注册 Win 组合键及保留系统键；原生菜单热键在松开修饰键后唤起）；完整桌面/生命周期验证待完成 |
-| StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮左键通过低级鼠标钩子和只读 UI Automation 识别，存在不确定时保留系统原生行为；真实多屏、触控和其他快捷键回归待完成；外观替换、任务栏更改不做 |
+| StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮左键通过低级鼠标钩子和只读 UI Automation 识别，新增多任务栏精确 StartButton 预取与中心点核验，存在不确定时保留系统原生行为；真实多屏、触控和其他快捷键回归待完成；外观替换、任务栏更改不做 |
 | StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 当前用户独立 Shell verb、CLI 路径固定；不改 Explorer 进程或 Arke 默认行为，视图中根据位置切换取消固定、完整 Shell PIDL 扩展仍待实现 |
 | StartMenuHelper/ModernSettings*.cpp | 现代设置枚举、命令及 Shell 集成 | 读取 Windows 实际 XML、新旧 SettingIdentity 结构、MUI 资源、名称/关键词去重、按 host 选择系统激活途径；旧版系统程序路径限制，真实系统页面交互待验收 |
 | StartMenuDLL/LogManager.cpp, Lib/Translations.cpp, ResourceHelper.cpp, LanguageSettingsHelper.cpp | 诊断、资源、翻译、多语言、帮助 | 待移植 |

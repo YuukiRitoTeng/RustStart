@@ -5,7 +5,7 @@ use async_channel::{Receiver, Sender};
 use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Hotkey, Bounds, menu_bounds};
 use ruststart::openshell::runtime_settings::RuntimeSettings;
 use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
-use windows::{core::w, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
+use windows::{core::{BOOL,w}, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
 
 const INJECTED_MARK: usize = 0x5253_5452;
 // A recent exact accessibility hit is required for a mouse replacement.
@@ -72,7 +72,7 @@ fn trigger_config(settings:&RuntimeSettings)->u32{
     })
 }
 struct Captured{hit:StartHit,trigger:Trigger,mode:u32}
-struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hotkeys:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
+struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hotkeys:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hits: Mutex<Vec<StartHit>> }
 impl Shared{fn mode(&self,trigger:Trigger)->u32{(self.triggers.load(Ordering::Acquire)>>(trigger as u32*3))&7}}
 struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<Captured> }
 fn send_trigger(state:&State,trigger:Trigger,mode:u32,anchor:Option<(i32,i32)>){
@@ -91,7 +91,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hotkeys:AtomicU32::new(hotkey_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hotkeys:AtomicU32::new(hotkey_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hits: Mutex::new(Vec::new()) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -290,20 +290,23 @@ fn in_menu_group(shared:&Shared,pt:POINT)->bool{
         unsafe{IsWindowVisible(hwnd)}.as_bool()&&rect(hwnd).is_some_and(|r|contains(r,pt))
     })
 }
+fn is_taskbar(hwnd:HWND)->bool{
+    if hwnd.0.is_null(){return false;}
+    let mut class=[0u16;64];let n=unsafe{GetClassNameW(hwnd,&mut class)};
+    n>0&&matches!(String::from_utf16_lossy(&class[..n as usize]).as_str(),"Shell_TrayWnd"|"Shell_SecondaryTrayWnd")
+}
 fn taskbar_at(pt: POINT) -> Option<HWND> {
-    let hit = unsafe { WindowFromPoint(pt) }; if hit.0.is_null() { return None; }
-    let root = unsafe { GetAncestor(hit, GA_ROOT) }; if root.0.is_null() { return None; }
-    let mut class = [0u16;64]; let n = unsafe { GetClassNameW(root,&mut class) };
-    if n <= 0 { return None; }
-    let name = String::from_utf16_lossy(&class[..n as usize]);
-    matches!(name.as_str(), "Shell_TrayWnd" | "Shell_SecondaryTrayWnd").then_some(root)
+    let hit=unsafe{WindowFromPoint(pt)};if hit.0.is_null(){return None;}
+    let root=unsafe{GetAncestor(hit,GA_ROOT)};
+    is_taskbar(root).then_some(root)
 }
 fn hit_geometry_valid(h: StartHit, pt: POINT) -> bool {
     contains(h.start_bounds, pt) && taskbar_at(pt).is_some_and(|window| window.0 as usize == h.taskbar && rect(window) == Some(h.taskbar_bounds))
 }
 fn recent_start(shared: &Shared, pt: POINT) -> Option<StartHit> {
-    let guard = shared.hit.try_lock().ok()?; let hit = (*guard)?; drop(guard);
-    if hit.observed.elapsed() > HIT_TTL { return None; }
+    let guard=shared.hits.try_lock().ok()?;
+    let hit=guard.iter().copied().find(|h|h.observed.elapsed()<=HIT_TTL&&contains(h.start_bounds,pt))?;
+    drop(guard);
     hit_geometry_valid(hit,pt).then_some(hit)
 }
 unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESULT {
@@ -346,9 +349,8 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
     unsafe { CallNextHookEx(None,code,wp,lp) }
 }
 
-fn uia_hit(uia: &IUIAutomation) -> Option<StartHit> {
-    let observed = Instant::now(); let mut pt = POINT::default();
-    unsafe { GetCursorPos(&mut pt) }.ok()?;
+fn uia_hit_at(uia:&IUIAutomation,pt:POINT)->Option<StartHit>{
+    let observed=Instant::now();
     let tray = taskbar_at(pt)?; let bounds = rect(tray)?;
     let mut item = unsafe { uia.ElementFromPoint(pt) }.ok()?;
     let walker = unsafe { uia.RawViewWalker() }.ok()?;
@@ -366,6 +368,44 @@ fn uia_hit(uia: &IUIAutomation) -> Option<StartHit> {
     }
     None
 }
+fn uia_hit(uia:&IUIAutomation)->Option<StartHit>{
+    let mut point=POINT::default();unsafe{GetCursorPos(&mut point)}.ok()?;
+    uia_hit_at(uia,point)
+}
+fn taskbars()->Vec<HWND>{
+    unsafe extern "system" fn visit(hwnd:HWND,lp:LPARAM)->BOOL{
+        if is_taskbar(hwnd)&&unsafe{IsWindowVisible(hwnd)}.as_bool(){
+            // The synchronous EnumWindows call owns this Vec until it returns.
+            unsafe{(&mut *(lp.0 as *mut Vec<HWND>)).push(hwnd);}
+        }
+        BOOL(1)
+    }
+    let mut bars=Vec::new();
+    let _=unsafe{EnumWindows(Some(visit),LPARAM((&mut bars as *mut Vec<HWND>)as isize))};
+    bars
+}
+/// Prewarm exact StartButton rectangles even before the cursor enters a
+/// taskbar, so a fast click is not dependent on polling cursor movement.
+/// No arbitrary rectangle is accepted: its center must also pass the
+/// existing point/ancestor validation against the same taskbar.
+fn prewarm_start_hits(uia:&IUIAutomation,condition:&IUIAutomationCondition,elements:&mut std::collections::HashMap<usize,IUIAutomationElement>)->Vec<StartHit>{
+    let mut hits=Vec::new();
+    let bars=taskbars();
+    elements.retain(|key,_|bars.iter().any(|bar|bar.0 as usize==*key));
+    for bar in bars{
+        let key=bar.0 as usize;
+        let item=if let Some(item)=elements.get(&key){item.clone()}else{
+            let Some(root)=unsafe{uia.ElementFromHandle(bar)}.ok()else{continue;};
+            let Some(item)=unsafe{root.FindFirst(TreeScope_Descendants,condition)}.ok()else{continue;};
+            elements.insert(key,item.clone());item
+        };
+        let Some(bounds)=unsafe{item.CurrentBoundingRectangle()}.ok()else{elements.remove(&key);continue;};
+        if bounds.left>=bounds.right||bounds.top>=bounds.bottom{continue;}
+        let center=POINT{x:bounds.left+(bounds.right-bounds.left)/2,y:bounds.top+(bounds.bottom-bounds.top)/2};
+        if let Some(hit)=uia_hit_at(uia,center).filter(|hit|hit.taskbar==key&&hit.start_bounds==bounds){hits.push(hit);}else{elements.remove(&key);}
+    }
+    hits
+}
 fn uia_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
     // UI Automation requires its own COM MTA. No COM calls from either hook.
     let hr = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
@@ -374,10 +414,27 @@ fn uia_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
         let uia: windows::core::Result<IUIAutomation> = unsafe { CoCreateInstance(&CUIAutomation,None,CLSCTX_INPROC_SERVER) };
         match uia {
             Ok(uia) => {
+            let condition=unsafe{uia.CreatePropertyCondition(UIA_AutomationIdPropertyId,&windows::Win32::System::Variant::VARIANT::from("StartButton"))}.ok();
+            let mut elements=std::collections::HashMap::new();
             let mut hover:Option<(usize,RECT,u32,Instant,bool)>=None;
             while !shared.stopping.load(Ordering::Acquire) {
-                let sampled = if shared.active.load(Ordering::Acquire) { uia_hit(&uia) } else { None };
-                if let Ok(mut hit) = shared.hit.lock() { *hit = sampled; }
+                let active=shared.active.load(Ordering::Acquire);
+                let sampled=if active{uia_hit(&uia)}else{None};
+                // Publish the direct hit first; an unresponsive secondary UIA
+                // provider cannot hold the input hook's mutex during a read.
+                if let Ok(mut hits)=shared.hits.lock(){
+                    hits.retain(|h|active&&h.observed.elapsed()<=HIT_TTL);
+                    if let Some(sample)=sampled{hits.retain(|h|h.taskbar!=sample.taskbar);hits.insert(0,sample);}
+                }
+                if active{
+                    if let Some(condition)=&condition{
+                        let mut cached=prewarm_start_hits(&uia,condition,&mut elements);
+                        if let Some(sample)=sampled.filter(|h|h.observed.elapsed()<=HIT_TTL){
+                            cached.retain(|h|h.taskbar!=sample.taskbar);cached.insert(0,sample);
+                        }
+                        if let Ok(mut hits)=shared.hits.lock(){*hits=cached;}
+                    }
+                }
                 let mode=shared.mode(Trigger::Hover);
                 if mode==0||mode>3{hover=None;}
                 else if let Some(sample)=sampled{

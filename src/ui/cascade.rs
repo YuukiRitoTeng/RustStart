@@ -1,0 +1,344 @@
+//! Independent GPUI popup windows for the source menu's cascading containers.
+//! The root Menu owns the entire chain and remains visible while a child is open.
+use super::*;
+use ruststart::openshell::cascade::{self,Area};
+use std::sync::Mutex;
+use windows::Win32::{Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST},Foundation::RECT,UI::WindowsAndMessaging::GetWindowRect};
+
+#[derive(Clone,Copy)]
+pub(super) struct Anchor {
+    parent:AnyWindowHandle, area:Area, work:Area, y:f32, display:Option<DisplayId>,
+}
+fn area(b:Bounds<Pixels>)->Area{
+    Area{x:b.origin.x.into(),y:b.origin.y.into(),width:b.size.width.into(),height:b.size.height.into()}
+}
+fn hwnd(window:&Window)->Option<HWND>{
+    match HasWindowHandle::window_handle(window).ok()?.as_raw(){
+        RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None,
+    }
+}
+impl Anchor{
+    fn capture(window:&Window,cx:&App)->Self{
+        let display=window.display(cx);
+        let parent=area(window.bounds());
+        let mut work=display.as_ref().map(|d|area(d.visible_bounds())).unwrap_or(parent);
+        // Convert the real monitor work area from physical coordinates relative
+        // to this window, rather than guessing a taskbar height or position.
+        if let Some(hwnd)=hwnd(window){
+            let mut r=RECT::default();
+            let mut info=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>()as u32,..Default::default()};
+            if unsafe{GetWindowRect(hwnd,&mut r)}.is_ok()&&unsafe{GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut info)}.as_bool(){
+                let scale=window.scale_factor().max(0.1);let w=info.rcWork;
+                work=Area{x:parent.x+(w.left-r.left)as f32/scale,y:parent.y+(w.top-r.top)as f32/scale,
+                    width:(w.right-w.left)as f32/scale,height:(w.bottom-w.top)as f32/scale};
+            }
+        }
+        let mouse:f32=window.mouse_position().y.into();
+        let y=if mouse>=0.&&mouse<parent.height{parent.y+mouse}else{parent.y};
+        Self{parent:window.window_handle(),area:parent,work,y,display:display.map(|d|d.id())}
+    }
+}
+struct Spec {
+    title:String,
+    rows:Vec<RowAction>,
+    folder:Option<(Vec<String>,Vec<MenuItem>,bool)>,
+}
+impl Spec{
+    fn nodes(title:String,nodes:Vec<Node>)->Self{Self{title,rows:nodes.into_iter().map(|n|RowAction::Node(n,false)).collect(),folder:None}}
+    fn commands(title:String,items:Vec<MenuItem>)->Self{Self{title,rows:items.into_iter().map(RowAction::Command).collect(),folder:None}}
+    fn folder(title:String,roots:Vec<String>,items:Vec<MenuItem>,first:bool)->Self{Self{title,rows:Vec::new(),folder:Some((roots,items,first))}}
+}
+#[derive(Clone)]
+enum Event { Activate(RowAction), Hover(RowAction), Context(Node,bool), Drop(PendingDrop), Close }
+pub(super) struct PopupRecord { key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool }
+type Registry=Arc<Mutex<Vec<usize>>>;
+struct Registration { registry:Registry, hwnd:usize }
+impl Registration{
+    fn new(registry:Option<Registry>,window:&Window)->Option<Self>{
+        let registry=registry?;let hwnd=hwnd(window)?.0 as usize;
+        registry.lock().ok()?.push(hwnd);
+        Some(Self{registry,hwnd})
+    }
+}
+impl Drop for Registration{
+    fn drop(&mut self){if let Ok(mut windows)=self.registry.lock(){windows.retain(|h|*h!=self.hwnd);}}
+}
+
+struct Popup {
+    root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,
+    settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,
+    title:String,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,
+    anchors:HashMap<usize,(FocusHandle,ScrollAnchor)>,selected:Option<usize>,hover:Option<usize>,hover_epoch:u64,loading:bool,error:Option<String>,
+    _registration:Option<Registration>,
+}
+fn visible_command(item:&MenuItem,settings:&RuntimeSettings)->bool{
+    !item.is_command("search_box")&&item.command.as_deref().is_none_or(|cmd|shell_port::command_available(cmd,settings))
+}
+fn selectable(row:&RowAction,settings:&RuntimeSettings)->bool{
+    match row{RowAction::Command(i)=>i.kind==ItemKind::Command&&visible_command(i,settings),_=>true}
+}
+fn expandable(row:&RowAction,settings:&RuntimeSettings)->bool{
+    match row {
+        RowAction::Node(n,_)=>n.folder(),
+        RowAction::Command(i)=>{
+            let action=commands::resolve(i);
+            match action{
+                MenuAction::Programs=>settings.style()!=MenuStyle::Win7||settings.integer("ProgramsStyle",1)==0,
+                MenuAction::Apps|MenuAction::RecentPrograms|MenuAction::Submenu|MenuAction::Power(PowerCommand::ShutdownDialog)=>true,
+                MenuAction::Folder(_)=>!i.has_flag("NOEXPAND"),
+                MenuAction::Shell(target)=>i.is_command("control_panel")&&!i.has_flag("NOEXPAND")&&target.starts_with("::{"),
+                _=>false,
+            }
+        }
+        _=>false,
+    }
+}
+fn key(row:&RowAction)->String{
+    match row{RowAction::Node(n,_)=>format!("node:{}",n.target().to_lowercase()),RowAction::Command(i)=>format!("command:{}",i.name),RowAction::Search(e)=>format!("search:{}",e.target),RowAction::Jump(e)=>format!("jump:{}",e.label)}
+}
+impl Popup{
+    fn new(root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,spec:Spec,settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,registry:Option<Registry>,window:&mut Window,cx:&mut Context<Self>)->Self{
+        let focus=cx.focus_handle();focus.focus(window,cx);
+        let loading=spec.folder.is_some();
+        if let Some((roots,items,first))=spec.folder{
+            let settings=settings.clone();
+            let task=cx.background_spawn(async move{shell_port::children(roots,settings)});
+            cx.spawn(async move|this,cx|{
+                let result=task.await;let _=this.update(cx,|this,cx|{
+                    let mut commands=items.into_iter().map(RowAction::Command).collect::<Vec<_>>();
+                    match result{
+                        Ok(nodes)=>{
+                            let mut rows=nodes.into_iter().map(|n|RowAction::Node(n,false)).collect::<Vec<_>>();
+                            if first{commands.append(&mut rows);this.rows=commands;}else{rows.append(&mut commands);this.rows=rows;}
+                        }
+                        Err(e)=>{this.error=Some(e);this.rows=commands;}
+                    }
+                    this.loading=false;cx.notify();
+                });
+            }).detach();
+        }
+        Self{root,root_window,level,parent,settings,theme,title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
+            anchors:HashMap::new(),selected:None,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window)}
+    }
+    fn emit(&self,event:Event,window:&Window,cx:&mut Context<Self>){
+        let anchor=Anchor::capture(window,cx);
+        let root=self.root.clone();let root_window=self.root_window;let level=self.level;let parent=self.parent;
+        // Release the current popup's GPUI borrow before changing the window
+        // chain (closing the popup may remove this very view).
+        cx.defer(move|cx|{
+            let _=root_window.update(cx,|_,window,cx|{
+                let _=root.update(cx,|menu,cx|menu.popup_event(event,anchor,level,parent,window,cx));
+            });
+        });
+    }
+    fn hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
+        if !over{if self.hover==Some(index){self.hover=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);}return;}
+        self.selected=Some(index);self.hover=Some(index);self.hover_epoch=self.hover_epoch.wrapping_add(1);
+        let epoch=self.hover_epoch;
+        let delay=self.settings.integer("MenuDelay",-1);let delay=if delay<0{400}else{delay.min(5000) as u64};
+        let timer=cx.background_executor().timer(Duration::from_millis(delay));
+        cx.spawn_in(window,async move|this,cx|{
+            timer.await;
+            let _=this.update_in(cx,|this,window,cx|{
+                if this.hover_epoch==epoch&&this.hover==Some(index){
+                    if let Some(row)=this.rows.get(index).cloned(){this.emit(Event::Hover(row),window,cx);}
+                }
+            });
+        }).detach();cx.notify();
+    }
+    fn keyboard(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
+        let k=event.keystroke.key.as_str();let modifiers=event.keystroke.modifiers;
+        if modifiers.control||modifiers.alt||modifiers.platform{return;}
+        let rows=self.rows.iter().enumerate().filter(|(_,r)|selectable(r,&self.settings)).map(|(i,_)|i).collect::<Vec<_>>();
+        let current=self.selected.and_then(|i|rows.iter().position(|r|*r==i));
+        let direction=match k{"up"=>Some(Direction::Up),"down"=>Some(Direction::Down),"home"=>Some(Direction::First),"end"=>Some(Direction::Last),_=>None};
+        if let Some(direction)=direction{
+            if let Some(i)=navigation::select(&vec![0;rows.len()],current,direction){self.selected=Some(rows[i]);if let Some((focus,anchor))=self.anchors.get(&rows[i]){focus.focus(window,cx);anchor.scroll_to(window,cx);}}
+        }else{match k{
+            "escape"|"left"=>self.emit(Event::Close,window,cx),
+            "enter"|"space"|"right"=>if let Some(row)=self.selected.and_then(|i|self.rows.get(i)).cloned(){
+                if k!="right"||expandable(&row,&self.settings){self.emit(Event::Activate(row),window,cx);}
+            },
+            "menu"|"f10" if k=="menu"||modifiers.shift=>if let Some(RowAction::Node(node,pinned))=self.selected.and_then(|i|self.rows.get(i)){
+                if self.settings.boolean("EnableContextMenu",true)&&!node.item.is_apps_folder{self.emit(Event::Context(node.clone(),*pinned),window,cx);}
+            },
+            _=>return,
+        }}
+        cx.stop_propagation();cx.notify();
+    }
+}
+impl Render for Popup{
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_1();
+        if self.loading{rows=rows.child(div().p_3().child("正在加载…"));}
+        for (index,action) in self.rows.iter().enumerate(){
+            if let RowAction::Command(item)=action{
+                if item.kind==ItemKind::Separator{rows=rows.child(div().h(px(1.)).my_1().bg(rgba(0xadc8cb55)));continue;}
+                if item.kind!=ItemKind::Command||!visible_command(item,&self.settings){continue;}
+            }
+            let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>commands::item_label(i),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
+            let action=action.clone();let over=expandable(&action,&self.settings);
+            let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
+            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::Button).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(30.)).px_2().py_1().rounded_md().cursor_pointer()
+                .when(self.selected==Some(index),|d|d.bg(rgba(0x527a85aa))).hover(|d|d.bg(rgba(0x527a85aa)))
+                .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_row(index,*hover,window,cx)))
+                .on_click(cx.listener({let action=action.clone();move|this,_,window,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.selected=Some(index);this.emit(Event::Activate(action.clone()),window,cx);}}));
+            if let RowAction::Node(n,pinned)=&action{
+                row=row.child(icon(n,24.));
+                if n.item.is_new&&self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
+                if self.settings.boolean("EnableContextMenu",true)&&!n.item.is_apps_folder{
+                    let n=n.clone();let pinned=*pinned;
+                    row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,window,cx|this.emit(Event::Context(n.clone(),pinned),window,cx)));
+                }
+                if self.settings.boolean("EnableDragDrop",true)&&!n.item.is_apps_folder{
+                    let drag=DragItem{node:n.clone(),pinned:*pinned};
+                    row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())));
+                    if n.folder()&&std::path::Path::new(n.target()).is_dir(){
+                        let destination=std::path::PathBuf::from(n.target());let internal=destination.clone();
+                        row=row.on_drop(cx.listener(move|this,drag:&ExternalPaths,window,cx|{
+                            this.emit(Event::Drop(PendingDrop{paths:drag.paths().to_vec(),destination:destination.clone()}),window,cx);
+                        })).on_drop(cx.listener(move|this,drag:&DragItem,window,cx|{
+                            let path=std::path::PathBuf::from(drag.node.target());
+                            if path.is_absolute()&&path.exists(){this.emit(Event::Drop(PendingDrop{paths:vec![path],destination:internal.clone()}),window,cx);}
+                        }));
+                    }
+                }
+            }
+            row=row.child(div().flex_1().text_sm().overflow_hidden().child(label)).when(over,|d|d.child("›"));
+            rows=rows.child(row);
+        }
+        if !self.loading&&self.rows.is_empty(){rows=rows.child(div().p_3().child("没有项目"));}
+        if let Some(error)=&self.error{rows=rows.child(div().p_2().text_sm().child(error.clone()));}
+        let opacity=if self.settings.boolean("EnableGlass",true){(self.settings.integer("GlassOpacity",50).clamp(20,100)*255/100)as u32}else{255};
+        div().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba((self.theme.main<<8)|opacity)).text_color(rgb(self.theme.text))
+            .flex().flex_col().gap_1().child(div().text_sm().px_2().py_1().child(self.title.clone()))
+            .when_some(self.theme.font.clone(),|d,font|d.font_family(font))
+            .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.keyboard(event,window,cx))).child(rows)
+    }
+}
+
+impl Menu {
+    fn popup_spec(&self,action:&RowAction)->Result<Option<Spec>,String>{
+        if !expandable(action,&self.settings){return Ok(None);}
+        let spec=match action{
+            RowAction::Node(node,_)=>Spec::folder(node.name().to_owned(),node.roots(),Vec::new(),false),
+            RowAction::Command(item)=>{
+                let label=commands::item_label(item);
+                match commands::resolve(item){
+                    MenuAction::Programs=>{
+                        let mut nodes=self.catalog.programs.clone();
+                        if self.settings.boolean("AllProgramsMetro",true){nodes.push(Node{item:ruststart::openshell::programs_tree::apps_folder("应用".into(),false),icon:None,appid:None,folder_target:None});}
+                        Spec::nodes(label,nodes)
+                    }
+                    MenuAction::Apps=>Spec::nodes(label,self.catalog.apps.clone()),
+                    MenuAction::RecentPrograms=>Spec::nodes(label,self.recent()),
+                    MenuAction::Submenu|MenuAction::Power(PowerCommand::ShutdownDialog)=>Spec::commands(label,item.children.clone()),
+                    MenuAction::Folder(names)=>Spec::folder(label,shell_port::known_targets(&names)?,item.children.clone(),item.has_flag("ITEMS_FIRST")),
+                    MenuAction::Shell(target)=>Spec::folder(label,vec![target],item.children.clone(),item.has_flag("ITEMS_FIRST")),
+                    _=>return Ok(None)
+                }
+            }
+            _=>return Ok(None),
+        };
+        Ok(Some(spec))
+    }
+    pub(super) fn close_popups_from(&mut self,depth:usize,cx:&mut Context<Self>){
+        self.popup_epoch=self.popup_epoch.wrapping_add(1);
+        if depth==0{self.root_hover=None;self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
+        if depth>=self.popups.len(){return;}
+        for entry in self.popups.drain(depth..).rev(){let _=entry.handle.update(cx,|_,window,_|window.remove_window());}
+    }
+    fn start_popup(&mut self,depth:usize,action:&RowAction,spec:Spec,anchor:Anchor,root_window:AnyWindowHandle,hover:bool,cx:&mut Context<Self>){
+        if depth>=16||depth>self.popups.len(){return;}
+        let key=key(action);
+        if let Some(existing)=self.popups.get(depth).filter(|p|p.key==key&&p.parent==anchor.parent){
+            if !hover{let _=existing.handle.update(cx,|_,window,_|window.activate_window());}
+            return;
+        }
+        self.close_popups_from(depth,cx);let epoch=self.popup_epoch;
+        let height=if spec.folder.is_some(){480.}else{(spec.rows.len()as f32*34.+44.).clamp(116.,580.)};
+        let (bounds,left)=cascade::place(anchor.area,anchor.work,anchor.y,280.,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).is_some_and(|p|p.left));
+        let settings=self.settings.clone();let theme=self.theme.clone();
+        let registry=self.hook.as_ref().map(HookSession::popup_registry);
+        let root=cx.weak_entity();
+        let options=WindowOptions{window_bounds:Some(WindowBounds::Windowed(Bounds{origin:point(px(bounds.x),px(bounds.y)),size:size(px(bounds.width),px(bounds.height))})),display_id:anchor.display,
+            window_background:if settings.boolean("EnableGlass",true){WindowBackgroundAppearance::Blurred}else{WindowBackgroundAppearance::Opaque},
+            kind:WindowKind::PopUp,titlebar:None,is_movable:false,is_resizable:false,focus:!hover,..Default::default()};
+        let task=cx.open_window(options,move|window,cx|cx.new(|cx|Popup::new(root,root_window,depth,anchor.parent,spec,settings,theme,registry,window,cx)));
+        crate::menu_sound::play(&self.settings,"SoundPopup");
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                match result{
+                    Ok(handle)=>{
+                        let handle:AnyWindowHandle=handle.into();
+                        if this.popup_epoch==epoch&&this.popups.len()==depth{
+                            this.popups.push(PopupRecord{key,handle,parent:anchor.parent,left});
+                        }else{let _=handle.update(cx,|_,window,_|window.remove_window());}
+                    }
+                    Err(e)=>this.error=Some(format!("无法打开级联菜单：{e}")),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+    pub(super) fn open_programs(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if let Some(row)=ruststart::openshell::catalog::standard("programs"){
+            let item=MenuItem{name:"programs".into(),kind:ItemKind::Command,command:Some(row.command.clone()),standard:Some(row),link:None,label:None,tip:None,icon:None,flags:Vec::new(),children:Vec::new()};
+            self.activate_root_row(RowAction::Command(item),window,cx);
+        }
+    }
+    pub(super) fn activate_root_row(&mut self,action:RowAction,window:&mut Window,cx:&mut Context<Self>){
+        self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);
+        self.activate_from(action,Anchor::capture(window,cx),0,window,false,cx);
+    }
+    pub(super) fn hover_root_row(&mut self,action:RowAction,over:bool,window:&mut Window,cx:&mut Context<Self>){
+        if self.context.is_some()||self.confirmation.is_some()||self.pending_drop.is_some()||self.jump_context.is_some(){return;}
+        let key=key(&action);
+        if !over{
+            if self.root_hover.as_ref()==Some(&key){self.root_hover=None;self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
+            return;
+        }
+        self.root_hover=Some(key);self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);let epoch=self.root_hover_epoch;
+        if self.popups.is_empty()&&!expandable(&action,&self.settings){return;}
+        let delay=self.settings.integer("MenuDelay",-1);let delay=if delay<0{400}else{delay.min(5000) as u64};
+        let timer=cx.background_executor().timer(Duration::from_millis(delay));
+        cx.spawn_in(window,async move|this,cx|{
+            timer.await;
+            let _=this.update_in(cx,|this,window,cx|{
+                if this.root_hover_epoch==epoch{this.activate_from(action,Anchor::capture(window,cx),0,window,true,cx);}
+            });
+        }).detach();
+    }
+    fn activate_from(&mut self,action:RowAction,anchor:Anchor,depth:usize,window:&mut Window,hover:bool,cx:&mut Context<Self>){
+        match self.popup_spec(&action){
+            Ok(Some(spec))=>{self.start_popup(depth,&action,spec,anchor,window.window_handle(),hover,cx);return;}
+            Err(e)=>{self.error=Some(e);cx.notify();return;}
+            Ok(None)=>{}
+        }
+        self.close_popups_from(if hover{depth}else{0},cx);
+        if hover{return;}
+        if depth>0{window.activate_window();}
+        match action{
+            RowAction::Node(node,_)=>self.node_click(&node,cx),
+            RowAction::Command(item)=>self.command(item,window,cx),
+            RowAction::Search(entry)=>self.launch(&entry.target,None,false,cx),
+            RowAction::Jump(row)=>self.open_jump(row,cx),
+        }
+    }
+    fn popup_event(&mut self,event:Event,anchor:Anchor,level:usize,parent:AnyWindowHandle,window:&mut Window,cx:&mut Context<Self>){
+        // An event queued by an already-replaced sibling must not open a new branch.
+        if !self.popups.get(level).is_some_and(|p|p.handle==anchor.parent){return;}
+        match event{
+            Event::Activate(action)=>self.activate_from(action,anchor,level+1,window,false,cx),
+            Event::Hover(action)=>self.activate_from(action,anchor,level+1,window,true,cx),
+            Event::Context(node,pinned)=>{self.close_popups_from(0,cx);self.context=Some((node,pinned));window.activate_window();cx.notify();}
+            Event::Drop(drop)=>{self.close_popups_from(0,cx);self.pending_drop=Some(drop);window.activate_window();cx.notify();}
+            Event::Close=>{
+                self.close_popups_from(level,cx);
+                if parent==window.window_handle(){window.activate_window();}
+                else{let _=parent.update(cx,|_,w,_|w.activate_window());}
+            }
+        }
+    }
+}

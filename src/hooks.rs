@@ -48,7 +48,7 @@ impl Drop for InstanceEndpoint{
 }
 #[derive(Clone, Copy)]
 struct StartHit { taskbar: usize, taskbar_bounds: RECT, start_bounds: RECT, sampled: POINT, observed: Instant }
-struct Shared { active: AtomicBool, stopping: AtomicBool, replace_win:AtomicBool, replace_click:AtomicBool, thread_id: AtomicU32, menu: usize, hit: Mutex<Option<StartHit>> }
+struct Shared { active: AtomicBool, stopping: AtomicBool, replace_win:AtomicBool, replace_click:AtomicBool, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
 struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<StartHit> }
 thread_local! { static STATE: RefCell<Option<State>> = const { RefCell::new(None) }; }
 
@@ -63,7 +63,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), replace_win:AtomicBool::new(replace_win), replace_click:AtomicBool::new(replace_click), thread_id: AtomicU32::new(0), menu: menu.0 as usize, hit: Mutex::new(None) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), replace_win:AtomicBool::new(replace_win), replace_click:AtomicBool::new(replace_click), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -81,7 +81,13 @@ impl HookSession {
     }
     pub fn active(&self) -> bool { self.shared.active.load(Ordering::Acquire) }
     pub fn hwnd(&self) -> HWND { HWND(self.shared.menu as *mut _) }
-    pub fn dismiss(&self) { unsafe { let _ = ShowWindow(self.hwnd(), SW_HIDE); } }
+    pub fn popup_registry(&self)->Arc<Mutex<Vec<usize>>>{self.shared.popups.clone()}
+    pub fn dismiss(&self) {
+        if let Ok(popups)=self.shared.popups.lock(){
+            for handle in popups.iter(){unsafe{let _=ShowWindow(HWND(*handle as *mut _),SW_HIDE);}}
+        }
+        unsafe { let _ = ShowWindow(self.hwnd(), SW_HIDE); }
+    }
 }
 impl Drop for HookSession {
     fn drop(&mut self) {
@@ -191,6 +197,15 @@ unsafe extern "system" fn keyboard_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LR
 
 fn contains(r: RECT, p: POINT) -> bool { p.x >= r.left && p.x < r.right && p.y >= r.top && p.y < r.bottom }
 fn rect(hwnd: HWND) -> Option<RECT> { let mut r = RECT::default(); unsafe { GetWindowRect(hwnd,&mut r) }.ok()?; if r.right > r.left && r.bottom > r.top { Some(r) } else { None } }
+fn in_menu_group(shared:&Shared,pt:POINT)->bool{
+    if rect(menu_hwnd(shared)).is_some_and(|r|contains(r,pt)){return true;}
+    // A contended registry must not close a valid popup.
+    let Ok(popups)=shared.popups.try_lock()else{return true;};
+    popups.iter().copied().any(|h|{
+        let hwnd=HWND(h as *mut _);
+        unsafe{IsWindowVisible(hwnd)}.as_bool()&&rect(hwnd).is_some_and(|r|contains(r,pt))
+    })
+}
 fn taskbar_at(pt: POINT) -> Option<HWND> {
     let hit = unsafe { WindowFromPoint(pt) }; if hit.0.is_null() { return None; }
     let root = unsafe { GetAncestor(hit, GA_ROOT) }; if root.0.is_null() { return None; }
@@ -233,7 +248,7 @@ unsafe extern "system" fn mouse_proc(code: i32, wp: WPARAM, lp: LPARAM) -> LRESU
                     if let Some(hit) = recent_start(&state.shared,event.pt) { state.captured=Some(hit); return true; }
                 }
             }
-            if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN) && unsafe { IsWindowVisible(menu_hwnd(&state.shared)) }.as_bool() && rect(menu_hwnd(&state.shared)).is_some_and(|r| !contains(r,event.pt)) {
+            if matches!(msg,WM_LBUTTONDOWN|WM_RBUTTONDOWN|WM_MBUTTONDOWN|WM_XBUTTONDOWN) && unsafe { IsWindowVisible(menu_hwnd(&state.shared)) }.as_bool() && !in_menu_group(&state.shared,event.pt) {
                 let _ = state.events.try_send(HookEvent::Dismiss);
             }
             false

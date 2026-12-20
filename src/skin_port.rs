@@ -1,8 +1,9 @@
 //! Load user-installed Open-Shell .skin/.skin7 resources as DATA only.
-//! GPUI consumes the supported textual theme values; no DLL code executes.
+//! GPUI consumes text and image resources; no skin DLL code executes.
 use crate::shell_port::wide;
-use ruststart::openshell::{skin::{self,Theme},runtime_settings::RuntimeSettings,custom_menu::MenuStyle};
-use std::{fs,path::{Path,PathBuf}};
+use ruststart::openshell::{skin::{self,Theme},skin_bitmap::{Background,Raster,decode_dib},settings_text::{SettingsText,tokens},runtime_settings::RuntimeSettings,custom_menu::MenuStyle};
+use std::{fs,path::{Path,PathBuf},sync::Arc};
+use gpui_kit::{RenderImage,Window};
 use windows::{core::{PCWSTR,w},Win32::{Foundation::{HMODULE,FreeLibrary},Globalization::{MultiByteToWideChar,CP_ACP,MULTI_BYTE_TO_WIDE_CHAR_FLAGS},System::LibraryLoader::*}};
 fn decode(bytes:&[u8])->Result<String,String>{
     if let Some(bytes)=bytes.strip_prefix(&[0xff,0xfe]){
@@ -26,15 +27,20 @@ impl Resource{
         let flags=LOAD_LIBRARY_AS_DATAFILE|LOAD_LIBRARY_AS_IMAGE_RESOURCE;
         unsafe{LoadLibraryExW(PCWSTR(wide(&path.to_string_lossy()).as_ptr()),None,flags)}.map(Self).map_err(|e|e.to_string())
     }
-    fn text(&self,id:u16)->Result<String,String>{
-        let info=unsafe{FindResourceW(Some(self.0),PCWSTR(usize::from(id)as*const u16),w!("SKIN"))};
+    fn bytes(&self,id:u16,kind:PCWSTR,limit:usize)->Result<Vec<u8>,String>{
+        let info=unsafe{FindResourceW(Some(self.0),PCWSTR(usize::from(id)as*const u16),kind)};
         if info.0.is_null(){return Err(format!("皮肤资源 {id} 不存在"));}
         let size=unsafe{SizeofResource(Some(self.0),info)}as usize;
-        if size==0||size>4*1024*1024{return Err("皮肤资源大小无效".into());}
+        if size==0||size>limit{return Err("皮肤资源大小无效".into());}
         let handle=unsafe{LoadResource(Some(self.0),info)}.map_err(|e|e.to_string())?;
         let data=unsafe{LockResource(handle)};
         if data.is_null(){return Err("无法读取皮肤文本".into());}
-        decode(unsafe{std::slice::from_raw_parts(data.cast::<u8>(),size)})
+        Ok(unsafe{std::slice::from_raw_parts(data.cast::<u8>(),size)}.to_vec())
+    }
+    fn text(&self,id:u16)->Result<String,String>{decode(&self.bytes(id,w!("SKIN"),4*1024*1024)?)}
+    fn bitmap(&self,id:u16)->Result<Raster,String>{
+        if let Ok(data)=self.bytes(id,PCWSTR(2usize as *const u16),20*1024*1024){return decode_dib(&data);}
+        decode_png(&self.bytes(id,w!("IMAGE"),20*1024*1024)?)
     }
 }
 pub fn keys(style:MenuStyle)->(&'static str,&'static str,&'static str){
@@ -57,7 +63,9 @@ pub fn load(settings:&RuntimeSettings)->Result<Theme,String>{
     // independent GPUI theme remains usable if users have not installed one.
     if !path.exists()&&name=="Windows Aero"{return Ok(Theme::default());}
     let mut body;
+    let resource;
     if path.extension().is_some_and(|s|s.eq_ignore_ascii_case("txt")){
+        resource=None;
         body=decode(&fs::read(&path).map_err(|e|e.to_string())?)?;
         if let Some(id)=skin::variation_id(&body,&variation).filter(|id|*id>1){
             let file=path.with_file_name(format!("{id}.txt"));
@@ -66,11 +74,91 @@ pub fn load(settings:&RuntimeSettings)->Result<Theme,String>{
         }
     }else{
         if !path.extension().is_some_and(|s|s.eq_ignore_ascii_case("skin")||s.eq_ignore_ascii_case("skin7")){return Err("仅支持 .skin、.skin7 和文本皮肤".into());}
-        let resource=Resource::load(&path)?;
-        body=resource.text(1)?;
+        resource=Some(Resource::load(&path)?);
+        let loaded=resource.as_ref().unwrap();
+        body=loaded.text(1)?;
         if let Some(id)=skin::variation_id(&body,&variation).filter(|id|*id>1){
-            let extra=resource.text(id)?;body.push('\n');body.push_str(&extra);
+            let extra=loaded.text(id)?;body.push('\n');body.push_str(&extra);
         }
     }
-    Ok(skin::theme(&body,&options,settings.style()!=MenuStyle::Classic1))
+    let two_columns=settings.style()!=MenuStyle::Classic1;
+    let mut theme=skin::theme(&body,&options,two_columns);
+    let values=skin::effective_settings(&body,&options,two_columns);
+    let load_bitmap=|id|match &resource{
+        Some(resource)=>resource.bitmap(id),
+        None=>{
+            let bmp=path.with_file_name(format!("{id}.bmp"));
+            if bmp.exists(){decode_dib(&read_image(&bmp)?)}else{decode_png(&read_image(&path.with_file_name(format!("{id}.png")))?)}
+        }
+    };
+    theme.main_bitmap=background(&values,"Main_bitmap","Main_background","Main_opacity",theme.main,&load_bitmap)?;
+    theme.search_bitmap=background(&values,"Main_bitmap_search","Main_background","Main_opacity",theme.main,&load_bitmap)?;
+    theme.jump_bitmap=background(&values,"Main_bitmap_jump","Main_background","Main_opacity",theme.main,&load_bitmap)?;
+    theme.submenu_bitmap=background(&values,"Submenu_bitmap","Submenu_background","Submenu_opacity",theme.submenu,&load_bitmap)?;
+    Ok(theme)
+}
+fn read_image(path:&Path)->Result<Vec<u8>,String>{
+    if fs::metadata(path).map_err(|e|e.to_string())?.len()>20*1024*1024{return Err("皮肤图像文件过大".into());}
+    fs::read(path).map_err(|e|e.to_string())
+}
+fn decode_png(bytes:&[u8])->Result<Raster,String>{
+    if !bytes.starts_with(b"\x89PNG\r\n\x1a\n")||bytes.len()<24{return Err("皮肤 IMAGE 资源不是 PNG".into());}
+    let width=u32::from_be_bytes(bytes[16..20].try_into().unwrap());
+    let height=u32::from_be_bytes(bytes[20..24].try_into().unwrap());
+    if width==0||height==0||width.checked_mul(height).is_none_or(|n|n>4_194_304){return Err("皮肤 PNG 尺寸无效".into());}
+    let image=image::load_from_memory_with_format(bytes,image::ImageFormat::Png).map_err(|e|e.to_string())?.into_rgba8();
+    Raster::from_rgba(image.width(),image.height(),image.into_raw())
+}
+fn color(value:&str)->Option<[u8;4]>{
+    let hex=value.trim().strip_prefix('#')?;
+    let number=u32::from_str_radix(hex,16).ok()?;
+    if !matches!(hex.len(),6|8){return None;}
+    Some([(number>>16)as u8,(number>>8)as u8,number as u8,if hex.len()==8{(number>>24)as u8}else{255}])
+}
+fn background(settings:&SettingsText,name:&str,base:&str,opacity:&str,fallback:u32,load:&impl Fn(u16)->Result<Raster,String>)->Result<Option<Background>,String>{
+    let first=|key:&str|settings.find(key).and_then(|value|tokens(value,", \t").into_iter().next());
+    let value=first(name).unwrap_or_default();
+    let mask=first(&format!("{name}_mask")).unwrap_or_default();
+    let id=|value:&str|value.parse::<u16>().ok().filter(|id|*id!=0);
+    let mut raster=if let Some(id)=id(&value){Some(load(id)?)}else{None};
+    let mask_raster=if let Some(id)=id(&mask){Some(load(id)?)}else if let (Some(c),Some(r))=(color(&mask),&raster){Some(Raster::solid(r.width,r.height,c)?)}else{None};
+    if raster.is_none()&&mask_raster.is_none(){return Ok(None);}
+    let rgb=[(fallback>>16)as u8,(fallback>>8)as u8,fallback as u8,255];
+    if let Some(mask)=&mask_raster{
+        if raster.is_none(){
+            let mut solid=Raster::solid(mask.width,mask.height,color(&value).or_else(||first(base).as_deref().and_then(color)).unwrap_or(rgb))?;
+            solid.copy_alpha(mask);raster=Some(solid);
+        }
+        let tint=|i,default|first(&format!("{name}_tint{i}")).as_deref().and_then(color).unwrap_or(default);
+        raster.as_mut().unwrap().tint(mask,[tint(1,[0,120,215,255]),tint(2,rgb),tint(3,[0;4])])?;
+    }
+    let slices=|axis|first(&format!("{name}_slices_{axis}")).map_or_else(Vec::new, |_|settings.find(&format!("{name}_slices_{axis}")).map_or_else(Vec::new,|s|tokens(s,", \t").into_iter().map(|v|v.parse::<u32>()).collect::<Result<Vec<_>,_>>().unwrap_or_default()));
+    Ok(raster.map(|raster|Background{
+        raster:Arc::new(raster),slices_x:slices("X"),slices_y:slices("Y"),
+        alpha:settings.find(opacity).is_some_and(|s|!s.eq_ignore_ascii_case("solid")),
+    }))
+}
+#[derive(Default)]
+pub struct BitmapCache{
+    cached:Option<(Arc<Raster>,[u32;3],Arc<RenderImage>)>,
+}
+impl BitmapCache{
+    pub fn get(&mut self,background:Option<&Background>,window:&Window,secondary_width:Option<f32>)->Option<Arc<RenderImage>>{
+        let background=background?;
+        let scale=window.scale_factor();
+        let size=window.bounds().size;
+        let width=(f32::from(size.width)*scale).round()as u32;
+        let height=(f32::from(size.height)*scale).round()as u32;
+        let split=secondary_width.map(|w|width.saturating_sub((w*scale).round()as u32));
+        let key=[width,height,split.unwrap_or(0)];
+        if let Some((source,k,image))=&self.cached{
+            if Arc::ptr_eq(source,&background.raster)&&*k==key{return Some(image.clone());}
+        }
+        let mut bitmap=background.render(width,height,split,None).ok()?;
+        for p in bitmap.rgba.chunks_exact_mut(4){p.swap(0,2);}
+        let pixels=image::RgbaImage::from_raw(width,height,bitmap.rgba)?;
+        let image=Arc::new(RenderImage::new(vec![image::Frame::new(pixels)]));
+        self.cached=Some((background.raster.clone(),key,image.clone()));
+        Some(image)
+    }
 }

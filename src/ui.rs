@@ -47,6 +47,7 @@ struct Menu {
     row_handles:RefCell<HashMap<String,(FocusHandle,ScrollAnchor)>>,
     settings:RuntimeSettings,
     theme:ruststart::openshell::skin::Theme,
+    skin_image:crate::skin_port::BitmapCache,
     glass_state:Option<bool>,
     save_allowed:bool,
     catalog:Catalog,
@@ -149,7 +150,7 @@ impl Menu{
             Err(_)=>None,
         };
         let (theme,skin_error)=match crate::skin_port::load(&settings){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
-        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
+        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.refresh(cx);
@@ -1026,7 +1027,7 @@ impl Render for Menu {
                     }
 
                     }
-                    let mut right=div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba((self.theme.secondary<<8)|0x55)).text_color(rgb(self.theme.secondary_text));
+                    let mut right=div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba((self.theme.secondary<<8)|if self.theme.main_bitmap.is_some(){0}else{0x55})).text_color(rgb(self.theme.secondary_text));
                     let mut second=false;
                     for (i,item) in layout.items.iter().enumerate(){
                         if item.kind==ItemKind::ColumnBreak{second=true;continue;}
@@ -1146,10 +1147,16 @@ impl Render for Menu {
         let opacity=if glass{(self.settings.integer("GlassOpacity",50).clamp(20,100)*255/100)as u32}else{255};
         let visible=self.rows.borrow().iter().map(|r|r.id.clone()).collect::<HashSet<_>>();
         self.row_handles.borrow_mut().retain(|id,_|visible.contains(id));
-        let mut shell=div().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
-            .bg(rgba((self.theme.main<<8)|opacity)).text_color(rgb(self.theme.text))
+        let bitmap=if searching{self.theme.search_bitmap.as_ref().or(self.theme.main_bitmap.as_ref())}
+            else if matches!(self.page,Page::Jumps(_, _)){self.theme.jump_bitmap.as_ref().or(self.theme.main_bitmap.as_ref())}
+            else{self.theme.main_bitmap.as_ref()};
+        let secondary_width=(layout.style!=MenuStyle::Classic1).then_some(214.+self.theme.padding[2]as f32+16.);
+        let background=self.skin_image.get(bitmap,window,secondary_width);
+        let mut shell=div().relative().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
+            .bg(rgba(if background.is_some(){0}else{(self.theme.main<<8)|opacity})).text_color(rgb(self.theme.text))
             .when_some(self.theme.font.clone(),|s,font|s.font_family(font)).when_some(self.theme.font_size,|s,size|s.text_size(px(size)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.handle_menu_key(event,window,cx)));
+        if let Some(image)=background{shell=shell.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
         if !searching&&!matches!(self.page,Page::Home)&&!self.inline_programs(){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }

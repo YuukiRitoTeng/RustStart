@@ -67,6 +67,7 @@ impl Drop for Registration{
 struct Popup {
     root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,
     settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,
+    skin_image:crate::skin_port::BitmapCache,
     title:String,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,
     anchors:HashMap<usize,(FocusHandle,ScrollAnchor)>,selected:Option<usize>,hover:Option<usize>,hover_epoch:u64,loading:bool,error:Option<String>,
     _registration:Option<Registration>,
@@ -117,7 +118,7 @@ impl Popup{
                 });
             }).detach();
         }
-        Self{root,root_window,level,parent,settings,theme,title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
+        Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
             anchors:HashMap::new(),selected:None,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window)}
     }
     fn emit(&self,event:Event,window:&Window,cx:&mut Context<Self>){
@@ -168,7 +169,7 @@ impl Popup{
     }
 }
 impl Render for Popup{
-    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().flex().flex_col().gap_1();
         if self.loading{rows=rows.child(div().p_3().child("正在加载…"));}
         for (index,action) in self.rows.iter().enumerate(){
@@ -210,8 +211,11 @@ impl Render for Popup{
         if !self.loading&&self.rows.is_empty(){rows=rows.child(div().p_3().child("没有项目"));}
         if let Some(error)=&self.error{rows=rows.child(div().p_2().text_sm().child(error.clone()));}
         let opacity=if self.settings.boolean("EnableGlass",true){(self.settings.integer("GlassOpacity",50).clamp(20,100)*255/100)as u32}else{255};
-        div().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba((self.theme.main<<8)|opacity)).text_color(rgb(self.theme.text))
-            .flex().flex_col().gap_1().child(div().text_sm().px_2().py_1().child(self.title.clone()))
+        let background=self.skin_image.get(self.theme.submenu_bitmap.as_ref(),window,None);
+        let mut popup=div().relative().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba(if background.is_some(){0}else{(self.theme.submenu<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
+            .flex().flex_col().gap_1();
+        if let Some(image)=background{popup=popup.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
+        popup.child(div().text_sm().px_2().py_1().child(self.title.clone()))
             .when_some(self.theme.font.clone(),|d,font|d.font_family(font))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.keyboard(event,window,cx))).child(rows)
     }

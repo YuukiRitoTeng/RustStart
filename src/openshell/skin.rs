@@ -1,13 +1,15 @@
 //! GPUI theme values derived from the textual Open-Shell skin format.
 //! Source colors are RGB hex; Win32 COLORREF is converted only at the adapter.
-use super::settings_text::{SettingsText,tokens,eval_condition};
+use super::{settings_text::{SettingsText,tokens,eval_condition},skin_bitmap::Background};
 #[derive(Clone,Debug)]
 pub struct Theme{
     pub main:u32,pub text:u32,pub secondary:u32,pub secondary_text:u32,
     pub padding:[i32;4],pub font:Option<String>,pub font_size:Option<f32>,
+    pub main_bitmap:Option<Background>,pub search_bitmap:Option<Background>,pub jump_bitmap:Option<Background>,pub submenu_bitmap:Option<Background>,
+    pub submenu:u32,pub submenu_text:u32,
 }
 impl Default for Theme{
-    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None}}
+    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5}}
 }
 fn color(text:&SettingsText,name:&str)->Option<u32>{
     let value=text.find(name)?;
@@ -28,7 +30,7 @@ pub fn variation_id(body:&str,variation:&str)->Option<u16>{
     }
     None
 }
-pub fn theme(text:&str,options:&str,two_columns:bool)->Theme{
+pub fn effective_settings(text:&str,options:&str,two_columns:bool)->SettingsText{
     let mut enabled=Vec::<String>::new();
     let explicit=SettingsText::parse(options);
     // OPTION declarations are processed in source order. Boolean defaults
@@ -48,12 +50,17 @@ pub fn theme(text:&str,options:&str,two_columns:bool)->Theme{
     enabled.retain(|n|!n.eq_ignore_ascii_case("TWO_COLUMNS"));
     if two_columns{enabled.push("TWO_COLUMNS".into());}
     let refs=enabled.iter().map(String::as_str).collect::<Vec<_>>();
-    let settings=SettingsText::parse(text).filter_conditions(&refs);
+    SettingsText::parse(text).filter_conditions(&refs)
+}
+pub fn theme(text:&str,options:&str,two_columns:bool)->Theme{
+    let settings=effective_settings(text,options,two_columns);
     let mut result=Theme::default();
     result.main=color(&settings,"Main_background").unwrap_or(result.main);
     result.text=color(&settings,"Main_text_color").unwrap_or(result.text);
     result.secondary=color(&settings,"Main2_background").unwrap_or(result.main);
     result.secondary_text=color(&settings,"Main2_text_color").or_else(||color(&settings,"Main_text_color2")).unwrap_or(result.text);
+    result.submenu=color(&settings,"Submenu_background").unwrap_or(result.main);
+    result.submenu_text=color(&settings,"Submenu_text_color").unwrap_or(result.text);
     if let Some(padding)=settings.find("Main_padding"){
         let p=tokens(padding,", \t");
         if p.len()>=4{for (i,v) in p[..4].iter().enumerate(){if let Ok(value)=v.parse::<i32>(){result.padding[i]=value.clamp(0,64);}}}

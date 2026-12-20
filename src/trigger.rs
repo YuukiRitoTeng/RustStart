@@ -54,9 +54,64 @@ impl WinTap {
     pub fn cancel(&mut self) { self.candidate = None; }
 }
 
+/// Open-Shell settings use the Win32 HOTKEY control encoding, not MOD_*:
+/// low byte = virtual key; high byte = SHIFT(1), CONTROL(2), ALT(4), EXT(8).
+/// The optional registration never uses MOD_WIN or takes a bare typing key.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub struct Hotkey{pub vk:u8,pub modifiers:u8}
+impl Hotkey{
+    pub fn from_setting(value:i64)->Option<Self>{
+        let value=u16::try_from(value).ok()?;
+        if value&0xf000!=0{return None;}
+        let vk=value as u8;let modifiers=((value>>8)as u8)&7;
+        if !matches!(vk,0x30..=0x39|0x41..=0x5a|0x70..=0x87|0x1b|0x09|0x2e|0x20|0x21..=0x28|0x2d|0x60..=0x6f|0xba..=0xc0|0xdb..=0xdf)||modifiers==0{return None;}
+        // Keep native Ctrl+Esc, Task Manager, switch/close and secure keys.
+        if (vk==0x1b&&modifiers&2!=0)||(vk==0x09&&modifiers&4!=0)||(vk==0x73&&modifiers&4!=0)||(vk==0x2e&&modifiers&6==6){return None;}
+        if modifiers==1&&!matches!(vk,0x70..=0x87){return None;}
+        Some(Self{vk,modifiers})
+    }
+    pub fn setting(self)->i64{i64::from(self.vk)|(i64::from(self.modifiers)<<8)}
+    pub fn mod_flags(self)->u32{u32::from((self.modifiers&1)<<2|(self.modifiers&2)|(self.modifiers&4)>>2)}
+    pub fn format(value:i64)->String{
+        let Some(key)=Self::from_setting(value)else{return String::new();};
+        let mut parts=Vec::<String>::new();
+        for (bit,label) in [(2,"Ctrl"),(4,"Alt"),(1,"Shift")]{if key.modifiers&bit!=0{parts.push(label.into());}}
+        parts.push(match key.vk{0x30..=0x39|0x41..=0x5a=>(key.vk as char).to_string(),0x70..=0x87=>format!("F{}",key.vk-0x70+1),vk=>format!("VK{:02X}",vk)});
+        parts.join("+")
+    }
+    pub fn parse(input:&str)->Result<i64,String>{
+        if input.trim().is_empty(){return Ok(0);}
+        let mut modifiers=0;let mut key=None;
+        for part in input.split('+').map(|s|s.trim().to_ascii_uppercase()){
+            match part.as_str(){
+                "CTRL"|"CONTROL"=>modifiers|=2,"ALT"=>modifiers|=4,"SHIFT"=>modifiers|=1,
+                _=>{
+                    if key.is_some(){return Err("只能指定一个主键".into());}
+                    key=if let Some(raw)=part.strip_prefix("VK"){u8::from_str_radix(raw,16).ok()}
+                        else if part.len()==1&&part.as_bytes()[0].is_ascii_alphanumeric(){Some(part.as_bytes()[0])}
+                        else if let Some(n)=part.strip_prefix('F').and_then(|v|v.parse::<u8>().ok()).filter(|n|(1..=24).contains(n)){Some(0x70+n-1)}
+                        else{None};
+                    if key.is_none(){return Err("主键使用 A-Z、0-9、F1-F24 或 VK 十六进制代码".into());}
+                }
+            }
+        }
+        Self::from_setting(i64::from(key.ok_or("需要一个主键")?)|(i64::from(modifiers)<<8)).map(Self::setting).ok_or("请选择带修饰键且不属于保留系统快捷键的组合".into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn custom_hotkey_roundtrip_preserves_source_encoding(){
+        let value=Hotkey::parse("Ctrl+Alt+K").unwrap();
+        assert_eq!(value,0x064b);
+        assert_eq!(Hotkey::from_setting(value).unwrap().mod_flags(),3);
+        assert_eq!(Hotkey::format(value),"Ctrl+Alt+K");
+        assert_eq!(Hotkey::parse("").unwrap(),0);
+        for reserved in ["VK5B","Win+E","Ctrl+VK1B","Ctrl+Shift+VK1B","Alt+F4","Alt+VK09","Ctrl+Alt+VK2E","A"]{assert!(Hotkey::parse(reserved).is_err(),"{reserved}");}
+        assert_eq!(Hotkey::parse("Shift+F12").unwrap(),0x017b);
+    }
     #[test]
     fn plain_left_and_right_tap_only_once() {
         for key in [LWIN, RWIN] {

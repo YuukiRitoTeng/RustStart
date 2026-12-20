@@ -2,7 +2,7 @@
 //! GPUI; the UIA thread only reads accessibility state. No Explorer mutation,
 //! DLL injection, registry change, taskbar region, or taskbar window styling.
 use async_channel::{Receiver, Sender};
-use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Bounds, menu_bounds};
+use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Hotkey, Bounds, menu_bounds};
 use ruststart::openshell::runtime_settings::RuntimeSettings;
 use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
 use windows::{core::w, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
@@ -12,10 +12,11 @@ const INJECTED_MARK: usize = 0x5253_5452;
 const HIT_TTL: Duration = Duration::from_millis(250);
 
 #[derive(Debug)]
-pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Trigger(Trigger,u32), Dismiss, Instance(InstanceAction) }
+pub enum HookEvent { Ready, Failed(String), Warning(String), Toggle(Option<(i32,i32)>), Trigger(Trigger,u32), NativeHotkey(u8), Dismiss, Instance(InstanceAction) }
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum InstanceAction { Toggle=1, Open=2, Settings=3, Reload=4, Exit=5 }
 const INSTANCE_MSG:u32=WM_APP+0x521;
+const RECONFIGURE_HOTKEYS:u32=WM_APP+0x522;
 fn instance_class()->windows::core::PCWSTR{w!("RustStart.Instance.Commands.v1")}
 pub fn instance_running()->bool{
     unsafe{FindWindowExW(Some(HWND_MESSAGE),None,instance_class(),windows::core::PCWSTR::null())}.is_ok()
@@ -71,7 +72,7 @@ fn trigger_config(settings:&RuntimeSettings)->u32{
     })
 }
 struct Captured{hit:StartHit,trigger:Trigger,mode:u32}
-struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
+struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hotkeys:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hit: Mutex<Option<StartHit>> }
 impl Shared{fn mode(&self,trigger:Trigger)->u32{(self.triggers.load(Ordering::Acquire)>>(trigger as u32*3))&7}}
 struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<Captured> }
 fn send_trigger(state:&State,trigger:Trigger,mode:u32,anchor:Option<(i32,i32)>){
@@ -90,7 +91,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hotkeys:AtomicU32::new(hotkey_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hit: Mutex::new(None) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -104,6 +105,11 @@ impl HookSession {
     }
     pub fn configure(&self,settings:&RuntimeSettings) {
         self.shared.triggers.store(trigger_config(settings),Ordering::Release);
+        let next=hotkey_config(settings);
+        if self.shared.hotkeys.swap(next,Ordering::AcqRel)!=next{
+            let id=self.shared.thread_id.load(Ordering::Acquire);
+            if id!=0{let _=unsafe{PostThreadMessageW(id,RECONFIGURE_HOTKEYS,WPARAM(0),LPARAM(0))};}
+        }
         self.shared.hover_delay.store(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32,Ordering::Release);
     }
     pub fn active(&self) -> bool { self.shared.active.load(Ordering::Acquire) }
@@ -125,6 +131,45 @@ impl Drop for HookSession {
         if id != 0 { let _ = unsafe { PostThreadMessageW(id, WM_QUIT, WPARAM(0), LPARAM(0)) }; }
         let _ = unsafe { CloseHandle(self.mutex) };
     }
+}
+fn hotkey_config(settings:&RuntimeSettings)->u32{
+    ["CSMHotkey","WSMHotkey"].into_iter().enumerate().fold(0,|bits,(i,key)|{
+        let value=Hotkey::from_setting(settings.integer(key,0)).map_or(0,|h|h.setting()as u32);
+        bits|(value<<(i*16))
+    })
+}
+const HOTKEY_IDS:[i32;2]=[0x5351,0x5352];
+#[derive(Default)]
+struct RegisteredHotkeys{values:[Option<Hotkey>;2]}
+impl RegisteredHotkeys{
+    fn configure(&mut self,config:u32,events:&Sender<HookEvent>){
+        let wanted=[Hotkey::from_setting(i64::from(config&0xffff)),Hotkey::from_setting(i64::from(config>>16))];
+        for (i,id) in HOTKEY_IDS.into_iter().enumerate(){
+            if wanted[i]!=self.values[i]&&self.values[i].take().is_some(){let _=unsafe{UnregisterHotKey(None,id)};}
+        }
+        for (i,id) in HOTKEY_IDS.into_iter().enumerate(){
+            if self.values[i]==wanted[i]{continue;}
+            if let Some(key)=wanted[i]{
+                let flags=HOT_KEY_MODIFIERS(key.mod_flags())|MOD_NOREPEAT;
+                match unsafe{RegisterHotKey(None,id,flags,u32::from(key.vk))}{
+                    Ok(())=>self.values[i]=Some(key),
+                    Err(e)=>{let _=events.try_send(HookEvent::Warning(format!("开始菜单自定义快捷键 {} 注册失败，保留原程序：{e}",Hotkey::format(key.setting()))));}
+                }
+            }
+        }
+    }
+    fn on_message(&self,msg:&MSG,shared:&Shared,events:&Sender<HookEvent>){
+        let Some(i)=HOTKEY_IDS.iter().position(|id|*id as usize==msg.wParam.0)else{return;};
+        let Some(key)=self.values[i]else{return;};
+        let configured=(shared.hotkeys.load(Ordering::Acquire)>>(i*16))&0xffff;
+        let data=msg.lParam.0 as u32;
+        if configured!=key.setting()as u32||data>>16!=u32::from(key.vk)||(data&0xf)!=key.mod_flags(){return;}
+        let event=if i==0{HookEvent::Toggle(None)}else{HookEvent::NativeHotkey(key.vk)};
+        let _=events.try_send(event);
+    }
+}
+impl Drop for RegisteredHotkeys{
+    fn drop(&mut self){for (i,id) in HOTKEY_IDS.into_iter().enumerate(){if self.values[i].is_some(){let _=unsafe{UnregisterHotKey(None,id)};}}}
 }
 struct Hook(HHOOK);
 impl Drop for Hook { fn drop(&mut self) { let _ = unsafe { UnhookWindowsHookEx(self.0) }; } }
@@ -150,9 +195,17 @@ fn hook_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
     if !shared.stopping.load(Ordering::Acquire) {
         shared.active.store(true, Ordering::Release);
         let _ = tx.try_send(HookEvent::Ready);
+        let mut hotkeys=RegisteredHotkeys::default();
+        hotkeys.configure(shared.hotkeys.load(Ordering::Acquire),&tx);
         while !shared.stopping.load(Ordering::Acquire) {
             let result = unsafe { GetMessageW(&mut msg, None, 0, 0) }.0;
             if result <= 0 { break; }
+            if msg.hwnd.0.is_null()&&msg.message==RECONFIGURE_HOTKEYS{
+                hotkeys.configure(shared.hotkeys.load(Ordering::Acquire),&tx);continue;
+            }
+            if msg.hwnd.0.is_null()&&msg.message==WM_HOTKEY{
+                hotkeys.on_message(&msg,&shared,&tx);continue;
+            }
             unsafe { let _ = TranslateMessage(&msg); DispatchMessageW(&msg); }
         }
     }
@@ -371,6 +424,7 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
 
 /// Explicit user fallback: inject only a marked left Win tap. Our own hook
 /// bypasses these events and it never changes global keyboard configuration.
+pub fn hotkey_released(vk:u8)->bool{!modifier_down()&&!win_down()&&(unsafe{GetAsyncKeyState(i32::from(vk))})>=0}
 pub fn native_start()->bool{
     if modifier_down()||(unsafe{GetAsyncKeyState(VK_LWIN.0 as i32)})<0||(unsafe{GetAsyncKeyState(VK_RWIN.0 as i32)})<0{return false;}
     let events=[input(LWIN as u16,false,true),input(LWIN as u16,true,true)];
@@ -383,6 +437,15 @@ pub fn native_start()->bool{
 #[cfg(test)]
 mod instance_tests{
     use super::*;
+    #[test]
+    fn no_custom_hotkeys_are_registered_by_default(){
+        assert_eq!(hotkey_config(&RuntimeSettings::default()),0);
+        let mut settings=RuntimeSettings::default();
+        use ruststart::openshell::runtime_settings::SettingValue;
+        settings.set("CSMHotkey",SettingValue::Int(0x064b)).unwrap();
+        settings.set("WSMHotkey",SettingValue::Int(0x025b)).unwrap();
+        assert_eq!(hotkey_config(&settings),0x064b);
+    }
     #[test]
     fn default_triggers_do_not_change_shift_middle_or_other_shortcuts(){
         let settings=RuntimeSettings::default();let bits=trigger_config(&settings);

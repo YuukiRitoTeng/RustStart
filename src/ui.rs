@@ -155,6 +155,23 @@ impl Menu{
             HookEvent::Failed(e)=>{self.hook_status=Some(e);self.hook.take();}
             HookEvent::Warning(e)=>self.hook_status=Some(e),
             HookEvent::Dismiss=>{self.close_popups_from(0,cx);self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;if let Some(h)=&self.hook{h.dismiss();}},
+            HookEvent::NativeHotkey(vk)=>{
+                self.close_popups_from(0,cx);
+                if let Some(h)=&self.hook{h.dismiss();}
+                // WM_HOTKEY arrives at key-down; do not synthesize a Windows
+                // tap while the user's modifiers are still physically held.
+                let executor=cx.background_executor().clone();
+                cx.spawn_in(window,async move|this,cx|{
+                    for _ in 0..40{
+                        if hooks::hotkey_released(vk){
+                            let _=this.update_in(cx,|this,_,cx|{
+                                if this.hook.as_ref().is_some_and(HookSession::active)&&!hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
+                            });return;
+                        }
+                        executor.timer(Duration::from_millis(50)).await;
+                    }
+                }).detach();
+            }
             HookEvent::Trigger(trigger,mode)=>{
                 self.close_popups_from(0,cx);
                 if let Some(h)=&self.hook{h.dismiss();}
@@ -866,6 +883,18 @@ impl Menu{
                     }))));
             }
         }
+        for (key,label) in [("CSMHotkey","RustStart 自定义快捷键"),("WSMHotkey","原生开始菜单自定义快捷键")]{
+            let value=ruststart::trigger::Hotkey::format(self.settings.integer(key,0));
+            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().child(label))
+                .child(if value.is_empty(){"未绑定".into()}else{value})
+                .child(control(format!("{key}-edit"),"编辑",false,cx.listener(move|this,_,window,cx|{
+                    let value=ruststart::trigger::Hotkey::format(this.settings.integer(key,0));
+                    let input=cx.new(|cx|InputState::new(window,cx).placeholder("Ctrl+Alt+K（留空清除）"));
+                    input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
+                })))
+                .child(control(format!("{key}-clear"),"清除",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(0),cx)))));
+        }
         if self.settings.integer("Hover",0)!=0{
             let delay=self.settings.integer("StartHoverDelay",1000).clamp(100,10000);
             panel=panel.child(div().flex().items_center().justify_between().child("鼠标悬停延时").child(div().flex().items_center().gap_1()
@@ -1159,7 +1188,13 @@ impl Render for Menu {
                     body=body.child(div().flex().flex_col().gap_3().p_3().child(title.clone()).child(Input::new(field))
                         .child(control("edit-save","应用",true,cx.listener(move|this,_,_,cx|{
                             let value=field2.read(cx).value().to_string();
-                            this.set(&key,SettingValue::Text(value),cx);this.back(cx);
+                            if matches!(key.as_str(),"CSMHotkey"|"WSMHotkey"){
+                                match ruststart::trigger::Hotkey::parse(&value){
+                                    Ok(value)=>this.set(&key,SettingValue::Int(value),cx),
+                                    Err(e)=>{this.error=Some(e);cx.notify();return;}
+                                }
+                            }else{this.set(&key,SettingValue::Text(value),cx);}
+                            this.back(cx);
                         }))));
                 }
                 Page::Backup(field)=>{

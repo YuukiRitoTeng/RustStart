@@ -42,15 +42,16 @@ struct Spec {
     title:String,
     rows:Vec<RowAction>,
     folder:Option<(Vec<String>,Vec<MenuItem>,bool)>,
+    policy:cascade::Policy,
 }
 impl Spec{
-    fn nodes(title:String,nodes:Vec<Node>)->Self{Self{title,rows:nodes.into_iter().map(|n|RowAction::Node(n,false)).collect(),folder:None}}
-    fn commands(title:String,items:Vec<MenuItem>)->Self{Self{title,rows:items.into_iter().map(RowAction::Command).collect(),folder:None}}
-    fn folder(title:String,roots:Vec<String>,items:Vec<MenuItem>,first:bool)->Self{Self{title,rows:Vec::new(),folder:Some((roots,items,first))}}
+    fn nodes(title:String,nodes:Vec<Node>)->Self{Self{title,rows:nodes.into_iter().map(|n|RowAction::Node(n,false)).collect(),folder:None,policy:Default::default()}}
+    fn commands(title:String,items:Vec<MenuItem>)->Self{Self{title,rows:items.into_iter().map(RowAction::Command).collect(),folder:None,policy:Default::default()}}
+    fn folder(title:String,roots:Vec<String>,items:Vec<MenuItem>,first:bool)->Self{Self{title,rows:Vec::new(),folder:Some((roots,items,first)),policy:Default::default()}}
 }
 #[derive(Clone)]
-enum Event { Activate(RowAction), Hover(RowAction), Context(Node,bool), Drop(PendingDrop), Close }
-pub(super) struct PopupRecord { key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool }
+enum Event { Activate(RowAction), Hover(RowAction), Context(Node,bool), Drop(PendingDrop), SaveOrder(String,Vec<u32>), Close }
+pub(super) struct PopupRecord { key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool,policy:cascade::Policy }
 type Registry=Arc<Mutex<Vec<usize>>>;
 struct Registration { registry:Registry, hwnd:usize }
 impl Registration{
@@ -98,19 +99,46 @@ fn expandable(row:&RowAction,settings:&RuntimeSettings)->bool{
 fn key(row:&RowAction)->String{
     match row{RowAction::Node(n,_)=>format!("node:{}",n.target().to_lowercase()),RowAction::Command(i)=>format!("command:{}",i.name),RowAction::Search(e)=>format!("search:{}",e.target),RowAction::Jump(e)=>format!("jump:{}",e.label)}
 }
+fn apply_policy(rows:&mut Vec<RowAction>,policy:cascade::Policy,settings:&RuntimeSettings,key:Option<&str>)->Option<(String,Vec<u32>)>{
+    // Respect saved row ordering; descending sort reverses the automatic
+    // portion while retaining explicitly stored relative order.
+    if policy.sort_za&&rows.iter().all(|r|matches!(r,RowAction::Node(..))){
+        let mut start=0;
+        while start<rows.len(){
+            let order=match &rows[start]{RowAction::Node(n,_)=>n.item.order,_=>0};
+            let end=rows[start..].iter().position(|r|matches!(r,RowAction::Node(n,_) if n.item.order!=order)).map_or(rows.len(),|i|start+i);
+            rows[start..end].reverse();start=end;
+        }
+    }
+    let save=key.filter(|key|policy.sort_once&&settings.boolean("EnableDragDrop",true)&&!settings.order.contains_key(*key)).map(|key|(
+        key.to_owned(),rows.iter().filter_map(|r|match r{RowAction::Node(n,_)=>Some(n.item.name_hash()),_=>None}).collect()));
+    for row in rows{
+        if let RowAction::Node(n,_)=row{
+            if policy.no_extensions{n.item.primary.display_name=cascade::hide_extension(n.name()).to_owned();}
+            if policy.single_expand{n.item.primary.is_folder=false;}
+        }
+    }
+    save
+}
 impl Popup{
-    fn new(root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,spec:Spec,settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,registry:Option<Registry>,window:&mut Window,cx:&mut Context<Self>)->Self{
+    fn new(root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,mut spec:Spec,settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,registry:Option<Registry>,window:&mut Window,cx:&mut Context<Self>)->Self{
         let focus=cx.focus_handle();focus.focus(window,cx);
         let loading=spec.folder.is_some();
+        let policy=spec.policy;
         if let Some((roots,items,first))=spec.folder{
+            let order_key=roots.first().cloned().unwrap_or_default();
             let settings=settings.clone();
-            let task=cx.background_spawn(async move{shell_port::children(roots,settings)});
-            cx.spawn(async move|this,cx|{
-                let result=task.await;let _=this.update(cx,|this,cx|{
+            let task_settings=settings.clone();
+            let task=cx.background_spawn(async move{shell_port::children(roots,task_settings)});
+            cx.spawn_in(window,async move|this,cx|{
+                let result=task.await;let _=this.update_in(cx,|this,window,cx|{
                     let mut commands=items.into_iter().map(RowAction::Command).collect::<Vec<_>>();
                     match result{
                         Ok(nodes)=>{
                             let mut rows=nodes.into_iter().map(|n|RowAction::Node(n,false)).collect::<Vec<_>>();
+                            if let Some((key,order))=apply_policy(&mut rows,policy,&settings,Some(&order_key)){
+                                this.emit(Event::SaveOrder(key,order),window,cx);
+                            }
                             if first{commands.append(&mut rows);this.rows=commands;}else{rows.append(&mut commands);this.rows=rows;}
                         }
                         Err(e)=>{this.error=Some(e);this.rows=commands;}
@@ -118,7 +146,7 @@ impl Popup{
                     this.loading=false;cx.notify();
                 });
             }).detach();
-        }
+        }else{apply_policy(&mut spec.rows,policy,&settings,None);}
         Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
             anchors:HashMap::new(),selected:None,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window)}
     }
@@ -223,9 +251,9 @@ impl Render for Popup{
 }
 
 impl Menu {
-    fn popup_spec(&self,action:&RowAction)->Result<Option<Spec>,String>{
+    fn popup_spec(&self,action:&RowAction,parent_policy:cascade::Policy)->Result<Option<Spec>,String>{
         if !expandable(action,&self.settings){return Ok(None);}
-        let spec=match action{
+        let mut spec=match action{
             RowAction::Node(node,_)=>Spec::folder(node.name().to_owned(),node.roots(),Vec::new(),false),
             RowAction::Command(item)=>{
                 let label=commands::item_label(item);
@@ -245,6 +273,7 @@ impl Menu {
             }
             _=>return Ok(None),
         };
+        spec.policy=parent_policy.child(match action{RowAction::Command(item)=>Some(item),_=>None});
         Ok(Some(spec))
     }
     pub(super) fn close_popups_from(&mut self,depth:usize,cx:&mut Context<Self>){
@@ -262,7 +291,9 @@ impl Menu {
         }
         self.close_popups_from(depth,cx);let epoch=self.popup_epoch;
         let height=if spec.folder.is_some(){480.}else{(spec.rows.len()as f32*34.+44.).clamp(116.,580.)};
-        let (bounds,left)=cascade::place(anchor.area,anchor.work,anchor.y,280.,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).is_some_and(|p|p.left));
+        let policy=spec.policy;
+        let y=if policy.open_up{anchor.y-height.min(anchor.work.height)+32.}else{anchor.y};
+        let (bounds,left)=cascade::place(anchor.area,anchor.work,y,280.,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).is_some_and(|p|p.left));
         let settings=self.settings.clone();let theme=self.theme.clone();
         let registry=self.hook.as_ref().map(HookSession::popup_registry);
         let root=cx.weak_entity();
@@ -278,7 +309,7 @@ impl Menu {
                     Ok(handle)=>{
                         let handle:AnyWindowHandle=handle.into();
                         if this.popup_epoch==epoch&&this.popups.len()==depth{
-                            this.popups.push(PopupRecord{key,handle,parent:anchor.parent,left});
+                            this.popups.push(PopupRecord{key,handle,parent:anchor.parent,left,policy});
                         }else{let _=handle.update(cx,|_,window,_|window.remove_window());}
                     }
                     Err(e)=>this.error=Some(format!("无法打开级联菜单：{e}")),
@@ -316,7 +347,9 @@ impl Menu {
         }).detach();
     }
     fn activate_from(&mut self,action:RowAction,anchor:Anchor,depth:usize,window:&mut Window,hover:bool,cx:&mut Context<Self>){
-        match self.popup_spec(&action){
+        let parent_policy=depth.checked_sub(1).and_then(|i|self.popups.get(i)).map(|p|p.policy).unwrap_or_default();
+        let track=depth==0||parent_policy.track_recent;
+        match self.popup_spec(&action,parent_policy){
             Ok(Some(spec))=>{self.start_popup(depth,&action,spec,anchor,Window::window_handle(window),hover,cx);return;}
             Err(e)=>{self.error=Some(e);cx.notify();return;}
             Ok(None)=>{}
@@ -325,13 +358,19 @@ impl Menu {
         if hover{return;}
         if depth>0{window.activate_window();}
         match action{
-            RowAction::Node(node,_)=>self.node_click(&node,cx),
-            RowAction::Command(item)=>self.command(item,window,cx),
+            RowAction::Node(node,_)=>if node.folder(){self.node_click(&node,cx)}else{self.launch_with_tracking(node.target(),None,false,track,cx)},
+            RowAction::Command(item)=>self.command(item,window,track,cx),
             RowAction::Search(entry)=>self.launch(&entry.target,None,false,cx),
             RowAction::Jump(row)=>self.open_jump(row,cx),
         }
     }
     fn popup_event(&mut self,event:Event,anchor:Anchor,level:usize,parent:AnyWindowHandle,window:&mut Window,cx:&mut Context<Self>){
+        // First-open order is safe even if enumeration finished before the
+        // window registration or the user already closed that submenu.
+        let event=match event{
+            Event::SaveOrder(key,order)=>{if !self.settings.order.contains_key(&key)&&!order.is_empty(){self.settings.order.insert(key,order);self.persist();}return;}
+            other=>other,
+        };
         // An event queued by an already-replaced sibling must not open a new branch.
         if !self.popups.get(level).is_some_and(|p|p.handle==anchor.parent){return;}
         match event{
@@ -339,6 +378,7 @@ impl Menu {
             Event::Hover(action)=>self.activate_from(action,anchor,level+1,window,true,cx),
             Event::Context(node,pinned)=>{self.close_popups_from(0,cx);self.context=Some((node,pinned));window.activate_window();cx.notify();}
             Event::Drop(drop)=>{self.close_popups_from(0,cx);self.pending_drop=Some(drop);window.activate_window();cx.notify();}
+            Event::SaveOrder(..)=>unreachable!(),
             Event::Close=>{
                 self.close_popups_from(level,cx);
                 if parent==Window::window_handle(window){window.activate_window();}

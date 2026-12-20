@@ -25,7 +25,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | Open-Shell 源文件 | 对应工作 | 当前状态 |
 |---|---|---|
 | Lib/SettingsParser.cpp, StringUtils.cpp, FNVHash.cpp | INI/皮肤配置读取、文本/语言优先级、条件、树、哈希 | 已实现 Unicode 文本、查询、树、条件和宏的核心；Windows ACP、本地化与皮肤资源适配待完成 |
-| StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；独立 GPUI 级联弹出子菜单已接入；完整控制标志及桌面验证待完成；已有原始菜单文本编辑器 |
+| StartMenuDLL/CustomMenu.cpp, SettingsUI.cpp 默认菜单 | 3 种原始布局、命令、子菜单、列、控制标志、默认菜单数据 | 数据、核心解析、三种布局的 GPUI 接入、58 条命令路由；独立 GPUI 级联弹出子菜单已接入；已接入级联菜单 OPEN_UP/OPEN_UP_CHILDREN、SORT_ZA/SORT_ZA_CHILDREN、NOEXTENSIONS、SINGLE_EXPAND、TRACK_RECENT/NOTRACK_RECENT、文件夹 SORT_ONCE；多列与其余控制标志、实际桌面验证待完成；已有原始菜单文本编辑器 |
 | StartMenuDLL/SettingsUI.cpp, Lib/Settings.cpp, SettingsUIHelper.cpp | 全设置、默认/变更、依赖、锁定/组策略、备份导入导出、设置界面 | 369 条源声明完整保留；类型化默认值与独立持久化、部分设置 UI；兼容源项目 StartMenu XML 单选值、多行数据和导入/导出（隔离任务栏），源项目 Win7/经典共享设置链接已接入；原项目 SHRestricted 系统限制已接入；源项目 HKLM/HKCU 只读组策略（锁定值/默认/改变默认）及依赖表达式已接入；新增当前用户原 Open-Shell 注册表设置及 MRU 的显式只读迁移；其余选项行为、更旧版本迁移待完成；新增经典菜单显示/展开配置 |
 | StartMenuDLL/ProgramsTree.cpp | 多来源、树展开、排序、自动排序、固定顺序、新应用、重命名 | 双来源合并、FNV 排序键、Shell 枚举、分层导航、固定项拖放排序与持久化已接入；新增数字排序、主菜单倒序/初次排序保留顺序、文件夹快捷方式展开及新应用识别；Win7 样式内嵌树、按需展开／折叠、打包应用入口及键盘父子导航已接入；新增多窗级联、悬停延时、工作区翻转定位与分层键盘返回；其余排序选项及真实桌面交互待验证 |
 | StartMenuDLL/MenuContainer.cpp | 菜单生命周期、导航、子菜单、用户/电源、固定、最近/常用、菜单项排序、焦点、策略、RTL | 固定根目录、MRU、导航、电源确认及 UserAssist 常用程序排名已接入；本地删除／清空常用记录（不写系统 UserAssist）、数字访问键、最近项目排序；MFU 完整过滤、名称加速键、全部生命周期、策略及原行为待补齐；方向、首尾、Enter 激活、右键入口、Escape 分级及 GPUI 焦点已接入，仍需桌面验证 |

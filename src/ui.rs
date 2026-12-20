@@ -353,6 +353,9 @@ impl Menu{
         self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
     }
     fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
+        self.launch_with_tracking(target,args,admin,true,cx);
+    }
+    fn launch_with_tracking(&mut self,target:&str,args:Option<&str>,admin:bool,track:bool,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
         crate::menu_sound::play(&self.settings,"SoundCommand");
         let result=if let Some(id)=target.strip_prefix("ruststart-setting:"){
@@ -360,7 +363,7 @@ impl Menu{
         }else{platform::launch_args(target,args,admin)};
         match result{
             Ok(())=>{
-                if self.settings.integer("RecentPrograms",1)==1&&!target.starts_with("ruststart-setting:"){
+                if track&&self.settings.integer("RecentPrograms",1)==1&&!target.starts_with("ruststart-setting:"){
                     let appid=self.catalog.search.iter().find(|n|n.target().eq_ignore_ascii_case(target)&&n.item.primary.is_modern).and_then(|n|n.appid.clone());
                     if let Some(id)=appid{self.settings.recent.record_appid(&id);}else{self.settings.recent.record(target);}
                     self.persist();
@@ -451,7 +454,7 @@ impl Menu{
         let power=if self.settings.style()==MenuStyle::Win7{commands::shutdown_button(self.settings.integer("ShutdownCommand",1))}else{Some(PowerCommand::ShutdownDialog)};
         power.filter(|power|shell_port::power_available(*power,&self.settings))
     }
-    fn command(&mut self,item:MenuItem,window:&mut Window,cx:&mut Context<Self>){
+    fn command(&mut self,item:MenuItem,window:&mut Window,track:bool,cx:&mut Context<Self>){
         if item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){
             self.error=Some("当前 Windows 策略或会话不允许此操作".into());cx.notify();return;
         }
@@ -467,7 +470,7 @@ impl Menu{
             MenuAction::Folder(names)=>{
                 let title=label.clone();let open=item.has_flag("NOEXPAND");
                 match shell_port::known_targets(&names){
-                    Ok(roots) if open=>{if let Some(target)=roots.first(){self.launch(target,None,false,cx);}},
+                    Ok(roots) if open=>{if let Some(target)=roots.first(){self.launch_with_tracking(target,None,false,track,cx);}},
                     Ok(roots)=>self.load_folder(title,roots,item.children.clone(),item.has_flag("ITEMS_FIRST"),cx),
                     Err(e)=>self.error=Some(e),
                 }
@@ -475,7 +478,7 @@ impl Menu{
             MenuAction::Shell(target)=>{
                 if item.is_command("control_panel")&&!item.has_flag("NOEXPAND")&&target.starts_with("::{"){
                     self.load_folder(label,vec![target],item.children.clone(),item.has_flag("ITEMS_FIRST"),cx);
-                }else{self.launch(&target,None,false,cx);}
+                }else{self.launch_with_tracking(&target,None,false,track,cx);}
             },
             MenuAction::Command(command)=>{
                 if let Err(e)=shell_port::execute_command(&command){self.error=Some(e);}else if let Some(h)=&self.hook{h.dismiss();}

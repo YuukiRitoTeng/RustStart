@@ -130,7 +130,7 @@ pub(crate) fn eq_key(a: &str, b: &str) -> bool {
 
 /// GetToken semantics: skip separators; quoted token may contain separators.
 /// The quote is removed, and an unterminated quote consumes the rest.
-pub(crate) fn tokens(mut text: &str, separators: &str) -> Vec<String> {
+pub fn tokens(mut text: &str, separators: &str) -> Vec<String> {
     let mut out = Vec::new();
     while !text.is_empty() {
         text = text.trim_start_matches(|c| separators.contains(c));

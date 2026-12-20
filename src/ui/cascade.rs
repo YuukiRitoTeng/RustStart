@@ -35,7 +35,7 @@ impl Anchor{
         }
         let mouse:f32=window.mouse_position().y.into();
         let y=if mouse>=0.&&mouse<parent.height{parent.y+mouse}else{parent.y};
-        Self{parent:window.window_handle(),area:parent,work,y,display:display.map(|d|d.id())}
+        Self{parent:Window::window_handle(window),area:parent,work,y,display:display.map(|d|d.id())}
     }
 }
 struct Spec {
@@ -312,7 +312,7 @@ impl Menu {
     }
     fn activate_from(&mut self,action:RowAction,anchor:Anchor,depth:usize,window:&mut Window,hover:bool,cx:&mut Context<Self>){
         match self.popup_spec(&action){
-            Ok(Some(spec))=>{self.start_popup(depth,&action,spec,anchor,window.window_handle(),hover,cx);return;}
+            Ok(Some(spec))=>{self.start_popup(depth,&action,spec,anchor,Window::window_handle(window),hover,cx);return;}
             Err(e)=>{self.error=Some(e);cx.notify();return;}
             Ok(None)=>{}
         }
@@ -336,7 +336,7 @@ impl Menu {
             Event::Drop(drop)=>{self.close_popups_from(0,cx);self.pending_drop=Some(drop);window.activate_window();cx.notify();}
             Event::Close=>{
                 self.close_popups_from(level,cx);
-                if parent==window.window_handle(){window.activate_window();}
+                if parent==Window::window_handle(window){window.activate_window();}
                 else{let _=parent.update(cx,|_,w,_|w.activate_window());}
             }
         }

@@ -8,11 +8,11 @@ impl Drop for Watch{fn drop(&mut self){self.0.store(true,Ordering::Release);}}
 struct Notification(HANDLE);
 impl Drop for Notification{fn drop(&mut self){unsafe{let _=FindCloseChangeNotification(self.0);}}}
 impl Watch{
-    pub fn start()->Result<(Self,async_channel::Receiver<()>),String>{
+    pub fn start(settings:ruststart::openshell::runtime_settings::RuntimeSettings)->Result<(Self,async_channel::Receiver<()>),String>{
         let (tx,rx)=async_channel::bounded(1);
         let stop=Arc::new(AtomicBool::new(false));let worker=stop.clone();
         thread::Builder::new().name("ruststart-catalog-watch".into()).spawn(move||{
-            let Ok(roots)=shell_port::watch_roots()else{return;};
+            let Ok(roots)=shell_port::watch_roots(&settings)else{return;};
             let flags=FILE_NOTIFY_CHANGE_FILE_NAME|FILE_NOTIFY_CHANGE_DIR_NAME|FILE_NOTIFY_CHANGE_LAST_WRITE|FILE_NOTIFY_CHANGE_CREATION;
             let mut notifications=Vec::new();
             for root in roots{

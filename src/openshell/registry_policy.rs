@@ -1,6 +1,6 @@
 //! Read the source project's policy precedence (Settings.cpp::LoadValue).
 //! RustStart has separate per-user configuration and never writes these keys.
-use super::{catalog::{self,SettingDeclaration},runtime_settings::{SettingValue,PolicyValue}};
+use super::{catalog::{self,SettingDeclaration},runtime_settings::{SettingValue,PolicyValue,RuntimeSettings},menu_history::{RecentHistory,MRU_PROGRAMS_COUNT}};
 use std::collections::BTreeMap;
 use windows::{core::PCWSTR,Win32::System::Registry::*};
 
@@ -63,4 +63,27 @@ pub fn read()->BTreeMap<String,PolicyValue>{
         if let Some(value)=group_policy(HKEY_CURRENT_USER,&policy,s){out.insert(s.name.clone(),value);}
     }
     out
+}
+
+/// Explicit, read-only import of the source project's per-user values.
+/// Do not reuse its live pin directory, nor change the original registry.
+pub fn import_user(current:&RuntimeSettings)->Result<(RuntimeSettings,usize),String>{
+    let mut next=current.clone();let mut imported=0;
+    for s in catalog::settings().iter().filter(|s|!s.taskbar_visual()&&!matches!(s.kind.as_str(),"GROUP"|"RADIO"|"IMAGE")&&!s.declaration.contains("FLAG_NOSAVE")){
+        if s.name=="PinnedItemsPath"||s.declaration.contains("FLAG_SHARED"){continue;}
+        if let Some(value)=read_value(HKEY_CURRENT_USER,r"Software\OpenShell\StartMenu",&s.name,s){
+            if next.set(&s.name,value).is_ok(){imported+=1;}
+        }
+    }
+    let mru=RecentHistory::from_storage((0..MRU_PROGRAMS_COUNT).map_while(|i|string(HKEY_CURRENT_USER,r"Software\OpenShell\StartMenu\MRU",&i.to_string(),false)));
+    // Preserve existing RustStart history, keeping newly used programs first.
+    if imported==0&&mru.identities().is_empty(){return Err("未找到可导入的 Open-Shell 用户设置或最近记录".into());}
+    let mut merged=mru;
+    for item in current.recent.identities().iter().rev(){merged.record(item);}
+    next.recent=merged;
+    Ok((next,imported))
+}
+pub fn source_pin_path()->String{
+    string(HKEY_CURRENT_USER,r"Software\OpenShell\StartMenu","PinnedItemsPath",false)
+        .filter(|s|!s.trim().is_empty()).unwrap_or_else(||r"%APPDATA%\OpenShell\Pinned".into())
 }

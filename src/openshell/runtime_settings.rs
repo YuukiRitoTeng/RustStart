@@ -72,6 +72,8 @@ impl RuntimeSettings {
         // Open-Shell's UpdateDefaults applies layout-specific values.
         match s.name.as_str() {
             "PinnedPrograms"=>Some(SettingValue::Int(if self.style()==MenuStyle::Win7 {1}else{0})),
+            // Default isolation from an installed Open-Shell instance.
+            "PinnedItemsPath"=>Some(SettingValue::Text(r"%LOCALAPPDATA%\RustStart\Pinned".into())),
             "RecentPrograms"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1 {1}else{2})),
             "MaxRecentPrograms"=>Some(SettingValue::Int(if self.style()==MenuStyle::Classic1 {5}else{10})),
             "RecentProgsTop"=>Some(SettingValue::Bool(self.style()==MenuStyle::Classic1)),

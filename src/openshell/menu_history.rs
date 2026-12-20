@@ -3,7 +3,7 @@
 //! and StartMenuHelper/StartMenuExt.cpp. No shell/registry writes.
 use super::{custom_menu::MenuStyle, settings_text::eq_key};
 use serde::{Deserialize,Serialize};
-use std::path::PathBuf;
+use std::{path::{Path,PathBuf},fs,io};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PinnedMode { FastStartMenu, DedicatedFolder }
@@ -37,6 +37,50 @@ impl PinFolders {
     }
 }
 
+/// Copy original pin shortcut files to the independent RustStart directory.
+/// Preserve every existing destination, including same-named user shortcuts.
+pub fn copy_pins(source:&Path,destination:&Path)->io::Result<(usize,usize)>{
+    let source=source.canonicalize()?;
+    fs::create_dir_all(destination)?;
+    let destination=destination.canonicalize()?;
+    if source==destination{return Err(io::Error::other("源和目标固定目录相同"));}
+    let mut copied=0;let mut skipped=0;
+    for entry in fs::read_dir(&source)?{
+        let entry=entry?;
+        if !entry.file_type()?.is_file()||!entry.path().extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")||e.eq_ignore_ascii_case("url")){continue;}
+        let target=destination.join(entry.file_name());
+        if entry.metadata()?.len()>16*1024*1024{skipped+=1;continue;}
+        if fs::symlink_metadata(&target).is_ok(){skipped+=1;continue;}
+        match copy_pin_file(&entry.path(),&target){
+            Ok(())=>copied+=1,
+            Err(e) if e.kind()==io::ErrorKind::AlreadyExists=>skipped+=1,
+            Err(e)=>return Err(e),
+        }
+    }
+    Ok((copied,skipped))
+}
+#[cfg(windows)]
+fn copy_pin_file(source:&Path,target:&Path)->io::Result<()>{
+    use std::os::windows::ffi::OsStrExt;
+    use windows::{core::PCWSTR,Win32::Storage::FileSystem::CopyFileW};
+    let source=source.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    let target=target.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+    // CopyFile keeps alternate data streams such as Zone.Identifier and
+    // guarantees fail-if-exists at the filesystem operation itself.
+    unsafe{CopyFileW(PCWSTR(source.as_ptr()),PCWSTR(target.as_ptr()),true)}.map_err(|e|{
+        let code=e.code().0 as u32;
+        if code&0xffff0000==0x80070000{io::Error::from_raw_os_error((code&0xffff)as i32)}else{io::Error::other(e.to_string())}
+    })
+}
+#[cfg(not(windows))]
+fn copy_pin_file(source:&Path,target:&Path)->io::Result<()>{
+    let mut input=fs::File::open(source)?;
+    let mut output=fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+    if let Err(error)=io::copy(&mut input,&mut output).and_then(|_|output.sync_all()){
+        drop(output);let _=fs::remove_file(target);return Err(error);
+    }
+    Ok(())
+}
 pub const MRU_PROGRAMS_COUNT: usize = 40;
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(transparent)]
@@ -73,6 +117,22 @@ impl RecentHistory {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn migrate_shortcuts_without_modifying_source_or_overwriting(){
+        let root=std::env::temp_dir().join(format!("ruststart-pins-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let source=root.join("old");let dest=root.join("new");
+        fs::create_dir_all(&source).unwrap();fs::create_dir_all(&dest).unwrap();
+        fs::write(source.join("保留.lnk"),b"old").unwrap();
+        fs::write(source.join("new.url"),b"web").unwrap();
+        fs::write(source.join("ignored.exe"),b"not a shortcut").unwrap();
+        fs::write(dest.join("保留.lnk"),b"current").unwrap();
+        assert_eq!(copy_pins(&source,&dest).unwrap(),(1,1));
+        assert_eq!(fs::read(dest.join("保留.lnk")).unwrap(),b"current");
+        assert_eq!(fs::read(source.join("保留.lnk")).unwrap(),b"old");
+        assert!(!dest.join("ignored.exe").exists());
+        assert!(copy_pins(&source,&source).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
     #[test]
     fn original_pin_selection_never_seeds_alphabetical_apps() {
         let folders=PinFolders{user_start_menu:"user".into(),common_start_menu:Some("common".into()),dedicated:"own-pins".into()};

@@ -263,15 +263,42 @@ pub fn path_search(query:&str,subword:bool,cancel:&std::sync::atomic::AtomicU64,
     }
     out
 }
-fn pin_folders()->Result<PinFolders,String>{
-    Ok(PinFolders{user_start_menu:folder_path(&FOLDERID_StartMenu)?,common_start_menu:folder_path(&FOLDERID_CommonStartMenu).ok(),
-        dedicated:config_dir().map_err(|e|e.to_string())?.join("Pinned")})
+fn expand_environment(value:&str)->Result<String,String>{
+    use windows::Win32::System::Environment::ExpandEnvironmentStringsW;
+    let input=wide(value);
+    let count=unsafe{ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()),None)}as usize;
+    if count==0||count>32768{return Err("无法展开环境变量".into());}
+    let mut data=vec![0u16;count];
+    let len=unsafe{ExpandEnvironmentStringsW(PCWSTR(input.as_ptr()),Some(&mut data))}as usize;
+    if len==0||len>data.len(){return Err("无法展开环境变量".into());}
+    Ok(String::from_utf16_lossy(&data[..len.saturating_sub(1)]))
 }
-pub fn watch_roots()->Result<Vec<PathBuf>,String>{
+fn dedicated_pins(settings:&RuntimeSettings)->Result<PathBuf,String>{
+    let default=config_dir().map_err(|e|e.to_string())?.join("Pinned");
+    let Some(configured)=settings.text("PinnedItemsPath").filter(|p|!p.trim().is_empty())else{return Ok(default);};
+    let path=PathBuf::from(expand_environment(&configured)?);
+    if !path.is_absolute()||path.file_name().is_none(){return Err("固定目录必须为完整的非根目录路径".into());}
+    if let Ok(source)=expand_environment(&ruststart::openshell::registry_policy::source_pin_path()){
+        let source=PathBuf::from(source);
+        let comparable=|p:&Path|p.canonicalize().unwrap_or_else(|_|p.to_path_buf()).to_string_lossy().to_lowercase();
+        if comparable(&path)==comparable(&source){return Err("请使用独立固定目录；可从设置中复制原 Open-Shell 固定项".into());}
+    }
+    Ok(path)
+}
+fn pin_folders(settings:&RuntimeSettings)->Result<PinFolders,String>{
+    Ok(PinFolders{user_start_menu:folder_path(&FOLDERID_StartMenu)?,common_start_menu:folder_path(&FOLDERID_CommonStartMenu).ok(),
+        dedicated:dedicated_pins(settings)?})
+}
+pub fn watch_roots(settings:&RuntimeSettings)->Result<Vec<PathBuf>,String>{
     let _apartment=Apartment::new()?;
-    let pins=pin_folders()?;
+    let pins=pin_folders(settings)?;
     fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;
     Ok(std::iter::once(pins.user_start_menu).chain(pins.common_start_menu).chain([pins.dedicated]).collect())
+}
+pub fn migrate_source_pins()->Result<(usize,usize),String>{
+    let source=PathBuf::from(expand_environment(&ruststart::openshell::registry_policy::source_pin_path())?);
+    let destination=config_dir().map_err(|e|e.to_string())?.join("Pinned");
+    ruststart::openshell::menu_history::copy_pins(&source,&destination).map_err(|e|e.to_string())
 }
 fn roots_to_strings(r:ruststart::openshell::menu_history::MenuRoots)->Vec<String>{
     std::iter::once(r.primary).chain(r.secondary).map(|p|p.to_string_lossy().into_owned()).collect()
@@ -279,7 +306,7 @@ fn roots_to_strings(r:ruststart::openshell::menu_history::MenuRoots)->Vec<String
 pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     let _apartment=Apartment::new()?;
     let mut catalog=Catalog::default();
-    let pins=pin_folders()?;
+    let pins=pin_folders(&settings)?;
     if settings.pinned_mode()==PinnedMode::DedicatedFolder{fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;}
     let roots=roots_to_strings(pins.menu_roots(settings.pinned_mode(),false,!restricted(REST_NOCOMMONGROUPS)));
     let program_roots=known_targets(&["FOLDERID_Programs".into(),"FOLDERID_CommonPrograms".into()])?;
@@ -320,7 +347,7 @@ pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     Ok(catalog)
 }
 fn pin_root(settings:&RuntimeSettings)->Result<PathBuf,String>{
-    let roots=pin_folders()?;
+    let roots=pin_folders(settings)?;
     Ok(if settings.pinned_mode()==PinnedMode::DedicatedFolder{roots.dedicated}else{roots.user_start_menu})
 }
 pub fn pin_path(path:&Path,settings:&RuntimeSettings)->Result<(),String>{
@@ -471,7 +498,8 @@ pub fn toggle_desktop()->Result<(),String>{
     result(unsafe{shell.ToggleDesktop()})
 }
 pub fn execute_command(command:&str)->Result<(),String>{
-    let command=command.trim();
+    let expanded=expand_environment(command)?;
+    let command=expanded.trim();
     if command.is_empty(){return Err("自定义命令为空".into());}
     let (target,args)=if let Some(rest)=command.strip_prefix('"'){
         let (target,args)=rest.split_once('"').ok_or("自定义命令引号没有闭合")?;

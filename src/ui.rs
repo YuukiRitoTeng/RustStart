@@ -136,24 +136,11 @@ impl Menu{
                 Err(e)=>(None,Some(e))
             }
         }else{(None,None)};
-        let watch=match crate::catalog_watch::Watch::start(){
-            Ok((watch,events))=>{
-                cx.spawn(async move|this,cx|{
-                    while events.recv().await.is_ok(){
-                        if this.update(cx,|this,cx|{
-                            if this.loading{this.refresh_pending=true;}else{this.refresh(cx);}
-                        }).is_err(){break;}
-                    }
-                }).detach();
-                Some(watch)
-            }
-            Err(_)=>None,
-        };
         let (theme,skin_error)=match crate::skin_port::load(&settings){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:watch,refresh_pending:false,hook_status,subscriptions:vec![sub]};
-        this.refresh(cx);
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
+        this.restart_watch(cx);this.refresh(cx);
         if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
     }
@@ -213,7 +200,7 @@ impl Menu{
                 match runtime_settings::load(){
                     Ok(settings)=>{self.settings=settings;self.save_allowed=true;self.update_theme();
                         if let Some(h)=&self.hook{h.configure(&self.settings);}
-                        self.refresh(cx);
+                        self.restart_watch(cx);self.refresh(cx);
                     }
                     Err(e)=>{self.error=Some(e.to_string());self.save_allowed=false;}
                 }
@@ -224,6 +211,20 @@ impl Menu{
     }
     fn update_theme(&mut self){
         match crate::skin_port::load(&self.settings){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
+    }
+    fn restart_watch(&mut self,cx:&mut Context<Self>){
+        self._watch.take();
+        match crate::catalog_watch::Watch::start(self.settings.clone()){
+            Ok((watch,events))=>{
+                self._watch=Some(watch);
+                cx.spawn(async move|this,cx|{
+                    while events.recv().await.is_ok(){
+                        if this.update(cx,|this,cx|{if this.loading{this.refresh_pending=true;}else{this.refresh(cx);}}).is_err(){break;}
+                    }
+                }).detach();
+            }
+            Err(e)=>self.error=Some(e),
+        }
     }
     fn persist(&mut self){
         if self.save_allowed{if let Err(e)=runtime_settings::save(&self.settings){self.error=Some(e.to_string());}}
@@ -796,6 +797,7 @@ impl Menu{
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
         match self.settings.set(key,value){Ok(())=>{
             if key.starts_with("Skin")||key=="MenuStyle"{self.update_theme();}
+            if key=="PinnedItemsPath"{self.restart_watch(cx);}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
         },Err(e)=>self.error=Some(e)}
@@ -918,6 +920,18 @@ impl Menu{
         panel=panel.child(div().text_lg().child("固定项来源"));
         panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
             .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
+        if self.settings.pinned_mode()==ruststart::openshell::menu_history::PinnedMode::DedicatedFolder{
+            let value=self.settings.text("PinnedItemsPath").unwrap_or_default();
+            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().overflow_hidden().child(value))
+                .child(control("edit-pin-dir","更改固定目录",false,cx.listener(|this,_,window,cx|{
+                    let value=this.settings.text("PinnedItemsPath").unwrap_or_default();let input=cx.new(|cx|InputState::new(window,cx));
+                    input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting("PinnedItemsPath".into(),"RustStart 独立固定目录".into(),input),cx);
+                })))
+                .child(control("reset-pin-dir","恢复默认",false,cx.listener(|this,_,_,cx|{
+                    this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
+                }))));
+        }
         for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
@@ -972,7 +986,7 @@ impl Menu{
         }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
             match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;this.update_theme();
                 if let Some(h)=&this.hook{h.configure(&this.settings);}
-                this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
+                this.restart_watch(cx);this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
         }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
             for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
         }))));
@@ -1130,7 +1144,7 @@ impl Render for Menu {
                                         match runtime_settings::save(&settings){
                                             Ok(())=>{this.settings=settings;this.error=None;this.backup_notice=Some(format!("已导入，忽略 {ignored} 个不适用或无效设置"));
                                                 if let Some(h)=&this.hook{h.configure(&this.settings);}
-                                                this.refresh(cx);}
+                                                this.update_theme();this.restart_watch(cx);this.refresh(cx);}
                                             Err(e)=>this.error=Some(format!("无法保存导入的设置：{e}")),
                                         }
                                     }
@@ -1138,6 +1152,31 @@ impl Render for Menu {
                                 }
                                 cx.notify();
                             }))));
+                    panel=panel.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().flex_col().gap_2()
+                        .child("已安装的 Open-Shell 数据可单独迁移。导入仅合并用户设置和最近记录；固定项复制到 RustStart 默认独立目录，不覆盖现有文件。")
+                        .child(control("import-source-registry","导入 Open-Shell 用户设置及最近记录",false,cx.listener(|this,_,_,cx|{
+                            if !this.save_allowed{this.error=Some("当前配置不可写，请先修复".into());cx.notify();return;}
+                            match ruststart::openshell::registry_policy::import_user(&this.settings){
+                                Ok((settings,count))=>match runtime_settings::save(&settings){
+                                    Ok(())=>{this.settings=settings;this.error=None;this.backup_notice=Some(format!("已合并 {count} 项源设置及最近记录"));
+                                        if let Some(h)=&this.hook{h.configure(&this.settings);}this.update_theme();this.restart_watch(cx);this.refresh(cx);}
+                                    Err(e)=>this.error=Some(e.to_string()),
+                                },
+                                Err(e)=>this.error=Some(e),
+                            }cx.notify();
+                        })))
+                        .child(control("copy-source-pins","复制 Open-Shell 固定项（不覆盖）",false,cx.listener(|this,_,_,cx|{
+                            let task=cx.background_spawn(async{shell_port::migrate_source_pins()});
+                            cx.spawn(async move|this,cx|{
+                                let result=task.await;
+                                let _=this.update(cx,|this,cx|{
+                                    match result{
+                                        Ok((copied,skipped))=>{this.error=None;this.backup_notice=Some(format!("已复制 {copied} 项，跳过 {skipped} 项。切换到默认独立固定目录查看。"));this.refresh(cx);}
+                                        Err(e)=>this.error=Some(e),
+                                    }cx.notify();
+                                });
+                            }).detach();
+                        }))));
                     if let Some(notice)=&self.backup_notice{panel=panel.child(notice.clone());}
                     body=body.child(panel);
                 }

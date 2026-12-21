@@ -621,6 +621,39 @@ pub fn search_uri(query:&str)->String{
     }
     uri
 }
+pub fn autocomplete_search(path:&str,filter:&str,cancel:&std::sync::atomic::AtomicU64,request:u64)->Result<Vec<Entry>,String>{
+    use std::sync::atomic::Ordering;
+    // Shell attribute bits as used by Source CollectSearchItems.
+    const FOLDER:u32=0x2000_0000;
+    const STREAM:u32=0x0040_0000;
+    const LINK:u32=0x0001_0000;
+    const HIDDEN:u32=0x0008_0000;
+    #[link(name="shlwapi")]
+    unsafe extern "system"{fn PathMatchSpecW(file:*const u16,spec:*const u16)->i32;}
+    let _apartment=Apartment::new()?;
+    let dir=parse(&expand_environment(path)?)?;
+    let attr=result(unsafe{dir.GetAttributes(SFGAO_FLAGS(FOLDER|STREAM|LINK))})?;
+    if attr.0 != FOLDER{return Ok(Vec::new());}
+    let enumerator:IEnumShellItems=result(unsafe{dir.BindToHandler(None,&BHID_EnumItems)})?;
+    let pattern=wide(&format!("{filter}*"));
+    let mut entries=Vec::new();
+    while entries.len()<200&&cancel.load(Ordering::Acquire)==request{
+        let mut row=[None];let mut count=0;
+        result(unsafe{enumerator.Next(&mut row,Some(&mut count))})?;
+        if count==0{break;}
+        let Some(item)=row[0].take()else{continue;};
+        let Ok(attrs)=(unsafe{item.GetAttributes(SFGAO_FLAGS(FOLDER|HIDDEN))})else{continue;};
+        if attrs.0&HIDDEN!=0{continue;}
+        let Some(name)=display(&item,SIGDN_PARENTRELATIVEEDITING).or_else(||display(&item,SIGDN_NORMALDISPLAY))else{continue;};
+        if unsafe{PathMatchSpecW(wide(&name).as_ptr(),pattern.as_ptr())}==0{continue;}
+        let Some(mut target)=display(&item,SIGDN_FILESYSPATH)else{continue;};
+        let folder=attrs.0&FOLDER!=0;
+        if folder&&!target.ends_with('\\'){target.push('\\');}
+        entries.push((folder,Entry::new(name,target,Kind::File)));
+    }
+    entries.sort_by(|(af,a),(bf,b)|bf.cmp(af).then_with(||compare_names(&a.name,&b.name,true)));
+    Ok(entries.into_iter().map(|(_,e)|e).collect())
+}
 pub fn internet_search(query:&str)->Result<(),String>{
     use std::process::Command;
     use windows::core::HRESULT;
@@ -994,6 +1027,13 @@ mod tests {
         let _temp=Temp(dir.clone());
         let source=dir.join("示例.txt");fs::write(&source,b"copy test").unwrap();
         let dest=dir.join("destination");fs::create_dir(&dest).unwrap();
+        let cancel=std::sync::atomic::AtomicU64::new(1);
+        let matching=autocomplete_search(&dir.to_string_lossy(),"示",&cancel,1).unwrap();
+        assert_eq!(matching.len(),1);
+        assert_eq!(matching[0].target,source.to_string_lossy());
+        let folders=autocomplete_search(&dir.to_string_lossy(),"dest",&cancel,1).unwrap();
+        assert_eq!(folders.len(),1);
+        assert!(folders[0].target.ends_with('\\'));
         drop_files(&[source.clone()],&dest,DropEffect::Copy).unwrap();
         assert_eq!(fs::read(dest.join("示例.txt")).unwrap(),b"copy test");
         drop_files(&[source.clone()],&dest,DropEffect::Link).unwrap();

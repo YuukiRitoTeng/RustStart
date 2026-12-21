@@ -311,10 +311,12 @@ impl Menu{
         let query=self.search.read(cx).value().to_string();
         let ticket=self.search_ticket.fetch_add(1,Ordering::AcqRel)+1;
         self.indexed.clear();self.path_results.clear();self.search_warning=None;self.searching=false;
+        let autocomplete=self.settings.boolean("SearchAutoComplete",true).then(||search_match::autocomplete_path(&query)).flatten();
+        let path_mode=autocomplete.is_some();
         let files=self.settings.boolean("SearchFiles",true);
         let path=self.settings.boolean("SearchPrograms",true)&&self.settings.boolean("SearchPath",true);
         let subword=self.settings.boolean("SearchSubWord",true);
-        if query.trim().is_empty()||(!files&&!path){cx.notify();return;}
+        if query.trim().is_empty()||(!files&&!path&&autocomplete.is_none()){cx.notify();return;}
         self.searching=true;
         let cancel=self.search_ticket.clone();
         let contents=self.settings.boolean("SearchContents",false);
@@ -322,6 +324,9 @@ impl Menu{
         let task=cx.background_spawn(async move{
             std::thread::sleep(std::time::Duration::from_millis(180));
             if cancel.load(Ordering::Acquire)!=ticket {return (Vec::new(),Ok(Vec::new()));}
+            if let Some((directory,filter))=autocomplete{
+                return (Vec::new(),shell_port::autocomplete_search(&directory,&filter,&cancel,ticket));
+            }
             let paths=if path{shell_port::path_search(query.trim(),subword,&cancel,ticket)}else{Vec::new()};
             let indexed=if files{shell_port::indexed_search(query,contents,scopes,cancel,ticket)}else{Ok(Vec::new())};
             (paths,indexed)
@@ -331,13 +336,14 @@ impl Menu{
             let _=this.update(cx,|this,cx|{
                 if this.search_ticket.load(Ordering::Acquire)!=ticket{return;}
                 this.searching=false;this.path_results=paths;
-                match result{Ok(items)=>{diagnostics::event(this.settings.log_categories,diagnostics::SEARCH,"index_results",items.len() as u64);this.indexed=items;},Err(e)=>this.search_warning=Some(format!("Windows Search 暂不可用：{e}"))}
+                match result{Ok(items)=>{diagnostics::event(this.settings.log_categories,diagnostics::SEARCH,"index_results",items.len() as u64);this.indexed=items;},Err(e)=>this.search_warning=Some(if path_mode{format!("无法读取路径：{e}")}else{format!("Windows Search 暂不可用：{e}")})}
                 cx.notify();
             });
         }).detach();cx.notify();
     }
     fn all_results(&self,cx:&App)->Vec<Entry>{
         let query=self.search.read(cx).value().to_string();
+        if self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some(){return self.indexed.clone();}
         let mut output=Vec::new();
         if self.settings.boolean("SearchPrograms",true){
             let mut nodes:Vec<_>=self.catalog.search.iter().filter(|n|{
@@ -385,6 +391,11 @@ impl Menu{
     }
     fn result_sections(&self,cx:&App)->Vec<search_groups::Section>{
         let entries=self.all_results(cx);
+        if self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&self.search.read(cx).value().to_string()).is_some(){
+            if entries.is_empty(){return Vec::new();}
+            let total=entries.len();
+            return vec![search_groups::Section{category:Category::Files,entries,total}];
+        }
         let (collapsed,expanded)=if self.settings.style()==MenuStyle::Win7{
             let categories=search_groups::category_count(&entries,&self.catalog.search_scopes).max(1);
             ((self.search_view_rows/categories).max(3),self.search_view_rows.max(3))
@@ -781,6 +792,14 @@ impl Menu{
         if is_editor||self.confirmation.is_some()||self.context.is_some()||self.jump_context.is_some()||self.pending_drop.is_some(){return;}
         let rows=self.rows.borrow().clone();
         let current=rows.iter().position(|r|r.focus.is_focused(window));
+        if key=="tab"&&searching&&!modifiers.shift&&!modifiers.control&&!modifiers.alt&&!modifiers.platform&&self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some(){
+            let entry=current.and_then(|i|match &rows[i].action{RowAction::Search(e)=>Some(e.clone()),_=>None}).or_else(||self.results(cx).get(self.selected).cloned());
+            if let Some(entry)=entry{
+                let path=entry.target;
+                self.search.update(cx,|state,cx|{state.set_value(path.as_str(),window,cx);state.focus(window,cx);});
+                cx.stop_propagation();return;
+            }
+        }
         if matches!(key,"f2"|"delete")&&!modifiers.control&&!modifiers.alt&&!modifiers.shift&&self.settings.boolean("EnableContextMenu",true){
             if let Some(RowAction::Node(node,_))=current.and_then(|i|rows.get(i)).map(|r|&r.action){
                 self.prepare_file_edit(node.clone(),key=="f2",window,cx);cx.stop_propagation();return;
@@ -1133,7 +1152,7 @@ impl Menu{
                     this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
                 }))));
         }
-        for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("EnableAccessibility","菜单无障碍事件通知"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchInternet","显示互联网搜索入口"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
+        for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("EnableAccessibility","菜单无障碍事件通知"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchAutoComplete","输入路径时自动补全"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchInternet","显示互联网搜索入口"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
             let mut row=div().w_full().flex().items_center().justify_between().child(label);
@@ -1241,6 +1260,7 @@ impl Render for Menu {
         self.rows.borrow_mut().clear();
         let mut body=div().id("menu-body").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll();
         if searching{
+            let autocomplete=self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some();
             let sections=self.result_sections(cx);
             let empty=sections.is_empty();
             let mut index=0usize;
@@ -1248,7 +1268,7 @@ impl Render for Menu {
             for section in sections{
                 let category=section.category;
                 let expanded=self.search_expanded==Some(category);
-                let mut heading=div().flex().items_center().justify_between().px_2().py_1().text_sm().child(category.label(&self.catalog.search_scopes));
+                let mut heading=div().flex().items_center().justify_between().px_2().py_1().text_sm().child(if autocomplete{"路径补全（Tab 补全，Enter 打开）".into()}else{category.label(&self.catalog.search_scopes)});
                 if section.total>section.entries.len()||expanded{
                     heading=heading.child(control(format!("category-{category:?}"),if expanded{"收起".into()}else{format!("展开（{}）",section.total)},expanded,cx.listener(move|this,_,_,cx|{
                         this.search_expanded=if expanded{None}else{Some(category)};this.selected=0;this.scroll.set_offset(point(px(0.),px(0.)));cx.notify();
@@ -1267,12 +1287,12 @@ impl Render for Menu {
                 list=list.child(row);index+=1;
                 }
             }
-            if self.searching{list=list.child("正在搜索 Windows 索引…");}
+            if self.searching{list=list.child(if autocomplete{"正在读取路径…"}else{"正在搜索 Windows 索引…"});}
             if let Some(warning)=&self.search_warning{list=list.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
-            if self.settings.boolean("SearchFiles",true)&&self.settings.boolean("MoreResults",true){
+            if !autocomplete&&self.settings.boolean("SearchFiles",true)&&self.settings.boolean("MoreResults",true){
                 let query=query.clone();list=list.child(control("full-search","在 Windows 搜索中查看全部结果",false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
             }
-            if !self.searching&&self.settings.boolean("SearchInternet",true){
+            if !autocomplete&&!self.searching&&self.settings.boolean("SearchInternet",true){
                 let query=query.clone();
                 let label=self.settings.translations.find("Menu.SearchInternet").unwrap_or("搜索互联网").to_owned();
                 list=list.child(control("internet-search",label,false,cx.listener(move|this,_,_,cx|this.internet_search(&query,cx))));

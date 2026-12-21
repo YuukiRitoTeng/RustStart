@@ -18,7 +18,7 @@ function Stop-InstalledInstance {
         throw 'Another RustStart executable is running. Close it manually before proceeding.'
     }
     if ($running.Count -eq 0) { return }
-    Invoke-RustStart $exe '--exit' 
+    Invoke-RustStart $exe '--exit'
     $deadline = [DateTime]::UtcNow.AddSeconds(10)
     do {
         $running = @(Get-Process -Name ruststart -ErrorAction SilentlyContinue | Where-Object {

@@ -93,8 +93,8 @@ try {
     New-ItemProperty -LiteralPath $registry -Name DisplayIcon -Value $exe -Force | Out-Null
     $shell = Join-Path $PSHOME 'pwsh.exe'
     if (!(Test-Path -LiteralPath $shell)) { $shell = Join-Path $PSHOME 'powershell.exe' }
-    $uninstall = '"' + $shell + '" -NoProfile -File "' + (Join-Path $root 'install.ps1') + '" -Uninstall'
-    New-ItemProperty -LiteralPath $registry -Name UninstallString -Value $uninstall -Force | Out-Null
+    $uninstallCommand = '"' + $shell + '" -NoProfile -File "' + (Join-Path $root 'install.ps1') + '" -Uninstall'
+    New-ItemProperty -LiteralPath $registry -Name UninstallString -Value $uninstallCommand -Force | Out-Null
     New-ItemProperty -LiteralPath $registry -Name NoModify -Value 1 -PropertyType DWord -Force | Out-Null
     New-ItemProperty -LiteralPath $registry -Name NoRepair -Value 1 -PropertyType DWord -Force | Out-Null
 } catch {

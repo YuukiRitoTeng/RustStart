@@ -9,6 +9,9 @@ if (Test-Path -LiteralPath $dest) { throw 'Expected a clean runner.' }
 $script = Join-Path $PackageDirectory 'install.ps1'
 & $script -NoAutostart -NoLaunch
 $installed = Join-Path $dest 'ruststart.exe'
+$registered = Get-ItemPropertyValue 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\RustStart.OpenShellPort' -Name UninstallString
+$expectedCommand = '"' + (Join-Path $PSHOME 'pwsh.exe') + '" -NoProfile -File "' + (Join-Path $dest 'install.ps1') + '" -Uninstall'
+if ($registered -cne $expectedCommand) { throw 'Incorrect uninstall registration.' }
 $want = (Get-FileHash (Join-Path $PackageDirectory 'ruststart.exe')).Hash
 if ((Get-FileHash $installed).Hash -ne $want) { throw 'Installed binary hash mismatch.' }
 & $script -NoAutostart -NoLaunch

@@ -589,12 +589,21 @@ pub fn execute_command(command:&str)->Result<(),String>{
     else{let end=command.find(char::is_whitespace).unwrap_or(command.len());(&command[..end],command[end..].trim())};
     platform::launch_args(target,(!args.is_empty()).then_some(args),false)
 }
-pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Option<windows::Win32::Foundation::HWND>)->Result<(),String>{
+fn windows_update_pending()->bool{
+    use windows::Win32::System::Registry::{RegOpenKeyExW,RegCloseKey,HKEY_LOCAL_MACHINE,HKEY,KEY_READ};
+    let mut key=HKEY::default();
+    let result=unsafe{RegOpenKeyExW(HKEY_LOCAL_MACHINE,windows::core::w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired"),Some(0),KEY_READ,&mut key)};
+    if result==windows::Win32::Foundation::ERROR_SUCCESS{let _=unsafe{RegCloseKey(key)};true}else{false}
+}
+pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Option<windows::Win32::Foundation::HWND>,settings:&RuntimeSettings)->Result<(),String>{
     use ruststart::openshell::commands::PowerCommand::*;
     match power{
         Lock=>platform::Power::Lock.execute(),Sleep=>platform::Power::Sleep.execute(),
         LogOff=>platform::Power::SignOut.execute(),Restart=>platform::Power::Restart.execute(),
-        Shutdown=>platform::Power::Shutdown.execute(),Hibernate=>platform::hibernate(),
+        Shutdown=>if settings.boolean("HybridShutdown",true)&&!windows_update_pending(){
+            let root=std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
+            std::process::Command::new(PathBuf::from(root).join("System32/shutdown.exe")).args(["/s","/hybrid","/t","0"]).spawn().map(|_|()).map_err(|e|e.to_string())
+        }else{platform::Power::Shutdown.execute()},Hibernate=>platform::hibernate(),
         SwitchUser|Disconnect=>result(unsafe{windows::Win32::System::RemoteDesktop::WTSDisconnectSession(None,u32::MAX,false)}),
         RestartNoUpdate=>shutdown_without_updates(true),
         ShutdownNoUpdate=>shutdown_without_updates(false),

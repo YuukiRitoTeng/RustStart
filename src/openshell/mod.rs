@@ -25,3 +25,4 @@ pub mod skin_bitmap;
 pub mod diagnostics;
 pub mod translations;
 pub mod update;
+pub mod menu_behavior;

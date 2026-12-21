@@ -214,9 +214,12 @@ mod tests {
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct Bounds {pub left:i32,pub top:i32,pub right:i32,pub bottom:i32}
 pub fn menu_bounds(monitor:Bounds,work:Bounds,width:i32,height:i32,anchor:Option<(i32,i32)>)->Bounds{
+    menu_bounds_with_offset(monitor,work,width,height,anchor,(0,0),true,false)
+}
+pub fn menu_bounds_with_offset(monitor:Bounds,work:Bounds,width:i32,height:i32,anchor:Option<(i32,i32)>,offset:(i32,i32),next_to_taskbar:bool,align_work_area:bool)->Bounds{
     let width=width.clamp(1,(work.right-work.left).max(1));
     let height=height.clamp(1,(work.bottom-work.top).max(1));
-    let margin=12;
+    let margin=if next_to_taskbar&&!align_work_area{12}else{0};
     let center_x=anchor.map_or(work.left+(work.right-work.left)/2,|(x,_)|x);
     let center_y=anchor.map_or(work.top+(work.bottom-work.top)/2,|(_,y)|y);
     let gaps=[work.left-monitor.left,work.top-monitor.top,monitor.right-work.right,monitor.bottom-work.bottom];
@@ -228,8 +231,8 @@ pub fn menu_bounds(monitor:Bounds,work:Bounds,width:i32,height:i32,anchor:Option
         2=>(work.right-width-margin,center_y-height/2),
         _=>(center_x-width/2,work.bottom-height-margin),
     }};
-    let left=x.clamp(work.left,(work.right-width).max(work.left));
-    let top=y.clamp(work.top,(work.bottom-height).max(work.top));
+    let left=x.saturating_add(offset.0).clamp(work.left,(work.right-width).max(work.left));
+    let top=y.saturating_add(offset.1).clamp(work.top,(work.bottom-height).max(work.top));
     Bounds{left,top,right:left+width,bottom:top+height}
 }
 #[cfg(test)]

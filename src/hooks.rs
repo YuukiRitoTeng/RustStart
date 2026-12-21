@@ -2,7 +2,7 @@
 //! GPUI; the UIA thread only reads accessibility state. No Explorer mutation,
 //! DLL injection, registry change, taskbar region, or taskbar window styling.
 use async_channel::{Receiver, Sender};
-use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Hotkey, Bounds, menu_bounds};
+use ruststart::trigger::{LWIN, RWIN, WinTap, Tap, Hotkey, Bounds, menu_bounds_with_offset};
 use ruststart::openshell::runtime_settings::RuntimeSettings;
 use std::{cell::RefCell, sync::{Arc, Mutex, atomic::{AtomicBool, AtomicU32, Ordering}}, thread, time::{Duration, Instant}};
 use windows::{core::{BOOL,w}, Win32::{Foundation::*, Graphics::Gdi::*, System::{Com::*, LibraryLoader::GetModuleHandleW, Threading::{CreateMutexW, GetCurrentThreadId}}, UI::{Accessibility::*, Input::KeyboardAndMouse::*, WindowsAndMessaging::*}}};
@@ -473,15 +473,17 @@ pub fn popup_event(hwnd:HWND,open:bool){
     }
 }
 /// Operates only on the RustStart HWND, never on any taskbar window.
-pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,accessibility:bool) -> bool {
+pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,settings:&RuntimeSettings,size:(i32,i32)) -> bool {
+    let accessibility=settings.boolean("EnableAccessibility",true);
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return false; }
     if unsafe { IsWindowVisible(hwnd) }.as_bool() { if accessibility{popup_event(hwnd,false);}unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
     let monitor = match anchor { Some((x,y)) => unsafe { MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONEAREST) }, None => unsafe { MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTONEAREST) } };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if unsafe { GetMonitorInfoW(monitor,&mut info) }.as_bool() {
-        if let Some(r) = rect(hwnd) {
+        if rect(hwnd).is_some() {
             let as_bounds=|r:RECT|Bounds{left:r.left,top:r.top,right:r.right,bottom:r.bottom};
-            let placement=menu_bounds(as_bounds(info.rcMonitor),as_bounds(info.rcWork),r.right-r.left,r.bottom-r.top,anchor);
+            let offset=(settings.integer("HorizontalMenuOffset",0).clamp(-10000,10000) as i32,settings.integer("VerticalMenuOffset",0).clamp(-10000,10000) as i32);
+            let placement=menu_bounds_with_offset(as_bounds(info.rcMonitor),as_bounds(info.rcWork),size.0,size.1,anchor,offset,settings.boolean("ShowNextToTaskbar",true),settings.boolean("AlignToWorkArea",false));
             let _ = unsafe { SetWindowPos(hwnd,None,placement.left,placement.top,placement.right-placement.left,placement.bottom-placement.top,SWP_NOZORDER|SWP_NOACTIVATE) };
         }
     }
@@ -490,6 +492,12 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,accessibility:boo
     true
 }
 
+/// Read the OS's MenuShowDelay without changing system settings.
+pub fn system_menu_delay()->u32{
+    let mut delay=400u32;
+    unsafe{let _=SystemParametersInfoW(SPI_GETMENUSHOWDELAY,0,Some((&mut delay as *mut u32).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));}
+    delay
+}
 /// Explicit user fallback: inject only a marked left Win tap. Our own hook
 /// bypasses these events and it never changes global keyboard configuration.
 pub fn hotkey_released(vk:u8)->bool{!modifier_down()&&!win_down()&&(unsafe{GetAsyncKeyState(i32::from(vk))})>=0}

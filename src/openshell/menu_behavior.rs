@@ -1,0 +1,70 @@
+//! Source menu settings with bounded geometry and timing. Values follow
+//! Open-Shell SettingsUI.cpp and MenuContainer.cpp, not taskbar settings.
+use super::{runtime_settings::RuntimeSettings,custom_menu::MenuStyle};
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum Mnemonic { Select, Run, OpenJumps }
+pub fn mnemonic(settings:&RuntimeSettings,has_jumps:bool)->Mnemonic{
+    if !has_jumps||!settings.boolean("EnableJumplists",true){return Mnemonic::Run;}
+    match settings.integer("JumplistKeys",0){0=>Mnemonic::Select,2=>Mnemonic::OpenJumps,_=>Mnemonic::Run}
+}
+pub fn hover_delay(settings:&RuntimeSettings,system_delay:u32,programs:bool,split:bool)->u64{
+    let main=settings.integer("MenuDelay",-1);
+    let main=if main<0{i64::from(system_delay)}else{main}.clamp(0,5000);
+    let ratio=if programs{settings.integer("ProgramsMenuDelay",200)}else if split{settings.integer("SplitMenuDelay",200)}else{100};
+    (if main==0&&(programs||split){100}else{main} * ratio.clamp(0,1000)/100).clamp(0,5000) as u64
+}
+pub fn root_size(settings:&RuntimeSettings,font:f32)->(i32,i32){
+    let char_width=(font*0.55).clamp(5.,20.);
+    let classic_width=(settings.integer("MaxMainMenuWidth",60).clamp(20,180) as f32*char_width+72.).round() as i32;
+    let width=match settings.style(){
+        MenuStyle::Classic1=>classic_width,
+        MenuStyle::Classic2=>classic_width+244,
+        MenuStyle::Win7=>(settings.integer("ProgramsWidth",40).max(settings.integer("JumplistWidth",40)).clamp(20,160) as f32*char_width+360.).round() as i32,
+    };
+    let height=if settings.style()==MenuStyle::Win7{(settings.integer("MinMainHeight",20).clamp(8,80) as f32*(font+9.)+160.).round() as i32}else{640};
+    (width.clamp(360,1600),height.clamp(320,1800))
+}
+pub fn submenu_width(settings:&RuntimeSettings,font:f32)->f32{
+    (settings.integer("MaxMenuWidth",60).clamp(12,160) as f32*(font*0.55).clamp(5.,20.)+44.).clamp(180.,1000.)
+}
+/// COLOR settings are Win32 COLORREF (BGR); GPUI uses RGB.
+pub fn glass_color(settings:&RuntimeSettings,skin:u32)->u32{
+    if !settings.boolean("EnableGlass",true)||!settings.boolean("GlassOverride",false){return skin;}
+    let bgr=settings.integer("GlassColor",0) as u32;
+    let rgb=((bgr&255)<<16)|(bgr&0xff00)|((bgr>>16)&255);
+    let strength=settings.integer("GlassIntensity",0).clamp(0,100) as u32;
+    let mix=|shift:u32|(((skin>>shift)&255)*(100-strength)+((rgb>>shift)&255)*strength)/100;
+    (mix(16)<<16)|(mix(8)<<8)|mix(0)
+}
+pub fn opacity(settings:&RuntimeSettings)->u32{
+    if !settings.boolean("EnableGlass",true){return 255;}
+    let value=settings.integer("GlassOpacity",50).clamp(20,100);
+    let value=if settings.boolean("GlassOverride",false){(value+settings.integer("GlassBlending",0).clamp(0,100)).min(100)}else{value};
+    (value*255/100) as u32
+}
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::openshell::runtime_settings::SettingValue;
+    #[test]fn delay_uses_system_and_source_percentages(){
+        let mut s=RuntimeSettings::default();
+        assert_eq!(hover_delay(&s,350,false,false),350);
+        assert_eq!(hover_delay(&s,350,false,true),700);
+        s.set("MenuDelay",SettingValue::Int(0)).unwrap();
+        assert_eq!(hover_delay(&s,400,true,false),200);
+        assert_eq!(hover_delay(&s,400,false,false),0);
+    }
+    #[test]fn mnemonic_respects_enabled_jumplists(){
+        let mut s=RuntimeSettings::default();
+        s.set("EnableJumplists",SettingValue::Bool(true)).unwrap();
+        s.set("JumplistKeys",SettingValue::Int(2)).unwrap();
+        assert_eq!(mnemonic(&s,true),Mnemonic::OpenJumps);
+        assert_eq!(mnemonic(&s,false),Mnemonic::Run);
+    }
+    #[test]fn geometry_is_bounded_at_extreme_values(){
+        let s=RuntimeSettings::default();
+        let (w,h)=root_size(&s,14.);
+        assert!((360..=1600).contains(&w)&&(320..=1800).contains(&h));
+        assert!((180. ..=1000.).contains(&submenu_width(&s,14.)));
+    }
+}

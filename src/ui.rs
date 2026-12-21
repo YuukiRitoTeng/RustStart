@@ -6,7 +6,7 @@ use raw_window_handle::{HasWindowHandle,RawWindowHandle};
 use ruststart::{Entry,Kind};
 use ruststart::openshell::{
     commands::{self,MenuAction,PowerCommand},custom_menu::{MenuItem,ItemKind,MenuStyle},
-    runtime_settings::{self,RuntimeSettings,SettingValue},diagnostics,search_match,settings_backup,navigation::{self,Direction},search_groups::{self,Category},
+    runtime_settings::{self,RuntimeSettings,SettingValue},menu_behavior,diagnostics,search_match,settings_backup,navigation::{self,Direction},search_groups::{self,Category},
 };
 use std::{cell::RefCell,collections::{HashMap,HashSet},sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use windows::Win32::Foundation::HWND;
@@ -199,7 +199,9 @@ impl Menu{
             HookEvent::Toggle(anchor)=>{
                 self.close_popups_from(0,cx);
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
-                    if hooks::toggle_own_window(h.hwnd(),anchor,self.settings.boolean("EnableAccessibility",true)){
+                    let (width,height)=menu_behavior::root_size(&self.settings,self.theme.font_size.unwrap_or(14.));
+                    let scale=window.scale_factor().max(0.1);
+                    if hooks::toggle_own_window(h.hwnd(),anchor,&self.settings,((width as f32*scale).round() as i32,(height as f32*scale).round() as i32)){
                         crate::menu_sound::play(&self.settings,"SoundMain");
                         diagnostics::event(self.settings.log_categories,diagnostics::OPEN,"open",1);
                         self.update_theme();
@@ -243,7 +245,7 @@ impl Menu{
     }
     fn update_theme(&mut self){
         if let Err(e)=self.settings.refresh_translations(){self.error=Some(format!("翻译读取失败：{e}"));}
-        match crate::skin_port::load(&self.settings,self.skin_dpi){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
+        match crate::skin_port::load(&self.settings,self.skin_dpi){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();if self.settings.boolean("ReportSkinErrors",false){self.error=Some(format!("皮肤读取失败：{e}"));}}}
     }
     fn check_updates(&mut self,manual:bool,cx:&mut Context<Self>){
         if self.update_checking{return;}
@@ -523,13 +525,17 @@ impl Menu{
     fn node_click(&mut self,node:&Node,cx:&mut Context<Self>){
         if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
     }
+    fn open_folder_target(&mut self,node:&Node,cx:&mut Context<Self>){
+        let target=if self.settings.boolean("OpenTruePath",true){node.folder_target.as_deref().unwrap_or(node.target())}else{node.target()};
+        self.launch(target,None,false,cx);
+    }
     fn request_power(&mut self,power:PowerCommand,window:&mut Window,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
         if !shell_port::power_available(power,&self.settings){self.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
         if power==PowerCommand::ShutdownDialog{
             if let Some(h)=&self.hook{h.dismiss();}
             let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
-            if let Err(e)=shell_port::execute_power(power,hwnd){self.error=Some(e);}
+            if let Err(e)=shell_port::execute_power(power,hwnd,&self.settings){self.error=Some(e);}
         }else{self.confirmation=Some(power);}
         cx.notify();
     }
@@ -842,6 +848,11 @@ impl Menu{
                     if matches!(action,Activate(_)){
                         match &row.action{
                             RowAction::Node(n,_) if row.id.starts_with("tree-")&&n.folder()=>self.toggle_tree(n,cx),
+                            RowAction::Node(n,_) if !n.folder()=>match menu_behavior::mnemonic(&self.settings,n.appid.is_some()){
+                                menu_behavior::Mnemonic::Select=>{},
+                                menu_behavior::Mnemonic::Run=>self.activate_root_row(row.action.clone(),window,cx),
+                                menu_behavior::Mnemonic::OpenJumps=>self.show_jumps(n.clone(),cx),
+                            },
                             _=>self.activate_root_row(row.action.clone(),window,cx),
                         }
                     }
@@ -918,7 +929,9 @@ impl Menu{
         let id=format!("{id}-{}",node.target());
         let (focus,anchor)=self.row_focus(&id,0,RowAction::Node(node.clone(),pinned),cx);
         let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
-            .on_click(cx.listener(move|this,_,window,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{this.activate_root_row(RowAction::Node(n.clone(),pinned),window,cx);}));
+            .on_click(cx.listener(move|this,_,window,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{if n.folder()&&!n.item.is_apps_folder&&this.settings.boolean("SingleClickFolders",false){
+                    this.open_folder_target(&n,cx);
+                }else{this.activate_root_row(RowAction::Node(n.clone(),pinned),window,cx);}}));
         if !tree{row=row.on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Node(hover_node.clone(),pinned),*hover,window,cx)));}
         if grid{
             row=row.w(px(102.)).h(px(self.icon_size("LargeIconSize",34.).max(34.)+54.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
@@ -926,7 +939,11 @@ impl Menu{
         }else{
             row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.)))
                 .child(div().flex_1().overflow_hidden().text_sm().child(display_name));
-            if folder{row=row.child(if expanded{"⌄"}else{"›"});}
+            if folder{
+                let arrow=node.clone();
+                row=row.child(div().id(SharedString::from(format!("folder-arrow-{}",node.target()))).px_2().child(if expanded{"⌄"}else{"›"})
+                    .on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();if tree{this.toggle_tree(&arrow,cx)}else{this.activate_root_row(RowAction::Node(arrow.clone(),pinned),window,cx);}})));
+            }
         }
         if node.item.is_new && self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
         if self.settings.boolean("EnableContextMenu",true)&&!node.item.is_apps_folder{
@@ -985,7 +1002,7 @@ impl Menu{
     }
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
         match self.settings.set(key,value){Ok(())=>{
-            if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"|"Language"){self.update_theme();}
+            if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"|"Language"|"ReportSkinErrors"){self.update_theme();}
             if key=="PinnedItemsPath"{self.restart_watch(cx);}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
@@ -1082,6 +1099,44 @@ impl Menu{
             .child(control("glass-less","−",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)-5).max(20);this.set("GlassOpacity",SettingValue::Int(value),cx);})))
             .child(format!("{}%",self.settings.integer("GlassOpacity",50).clamp(20,100)))
             .child(control("glass-more","+",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)+5).min(100);this.set("GlassOpacity",SettingValue::Int(value),cx);})))));
+        panel=panel.child(div().text_lg().child("高级菜单选项"));
+        for (key,label) in [
+            ("SingleClickFolders","单击打开文件夹（箭头展开）"),("OpenTruePath","打开快捷方式指向的文件夹"),
+            ("SelectLastShutdown","打开电源菜单时选中末项"),("HybridShutdown","允许混合关机"),
+            ("ShowNextToTaskbar","与任务栏保留间距"),("AlignToWorkArea","对齐屏幕工作区域"),
+            ("ReportSkinErrors","报告皮肤解析错误"),("GlassOverride","使用自定义玻璃颜色"),
+        ]{
+            if !self.settings.enabled(key){continue;}
+            let enabled=self.settings.boolean(key,false);
+            panel=panel.child(div().flex().items_center().justify_between().child(label)
+                .child(control(format!("advanced-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
+        }
+        for (key,label) in [
+            ("MenuDelay","菜单展开延时（毫秒，-1 使用系统设置）"),("ProgramsMenuDelay","全部程序展开延时（%）"),("SplitMenuDelay","分离菜单延时（%）"),
+            ("ProgramsWidth","全部程序宽度（字符）"),("JumplistWidth","跳转列表宽度（字符）"),("MinMainHeight","主菜单最小高度（行）"),
+            ("MaxMainMenuWidth","经典主菜单宽度上限（字符）"),("MaxMenuWidth","子菜单宽度上限（字符）"),
+            ("HorizontalMenuOffset","水平偏移"),("VerticalMenuOffset","垂直偏移"),
+            ("GlassColor","玻璃颜色（COLORREF，十进制）"),("GlassIntensity","玻璃色度（%）"),("GlassBlending","玻璃混合（%）"),
+            ("UserPicturePath","自定义头像图片路径"),
+        ]{
+            if !self.settings.enabled(key){continue;}
+            let value=match self.settings.value(key){Some(SettingValue::Int(v))=>v.to_string(),Some(SettingValue::Text(v))=>v,_=>continue};
+            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().overflow_hidden().child(format!("{label}：{value}")))
+                .child(control(format!("advanced-edit-{key}"),"编辑",false,cx.listener(move|this,_,window,cx|{
+                    let value=match this.settings.value(key){Some(SettingValue::Int(v))=>v.to_string(),Some(SettingValue::Text(v))=>v,_=>return};
+                    let input=cx.new(|cx|InputState::new(window,cx));
+                    input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
+                })))
+                .child(control(format!("advanced-reset-{key}"),"默认",false,cx.listener(move|this,_,_,cx|{this.settings.reset(key);this.update_theme();this.persist();cx.notify();}))));
+        }
+        if self.settings.enabled("JumplistKeys"){
+            let mut row=div().flex().gap_1().flex_wrap();
+            for (i,label) in [(0,"选中"),(1,"启动"),(2,"打开跳转列表")]{
+                row=row.child(control(format!("jump-key-{i}"),label,self.settings.integer("JumplistKeys",0)==i,cx.listener(move|this,_,_,cx|this.set("JumplistKeys",SettingValue::Int(i),cx))));
+            }
+            panel=panel.child(div().child("跳转列表助记键")).child(row);
+        }
         panel=panel.child(div().text_lg().child("菜单声音"));
         for (key,label) in [("SoundMain","打开开始菜单"),("SoundPopup","展开子菜单"),("SoundCommand","执行命令"),("SoundDrop","拖放项目")]{
             let value=self.settings.text(key).unwrap_or_default();
@@ -1394,6 +1449,11 @@ impl Render for Menu {
                                     Ok(value)=>this.set(&key,SettingValue::Int(value),cx),
                                     Err(e)=>{this.error=Some(e);cx.notify();return;}
                                 }
+                            }else if matches!(this.settings.value(&key),Some(SettingValue::Int(_))){
+                                match value.trim().parse::<i64>(){
+                                    Ok(value)=>this.set(&key,SettingValue::Int(value),cx),
+                                    Err(_)=>{this.error=Some("请输入有效整数".into());cx.notify();return;}
+                                }
                             }else{this.set(&key,SettingValue::Text(value),cx);}
                             this.back(cx);
                         }))));
@@ -1490,7 +1550,7 @@ impl Render for Menu {
                 }
             }
         }
-        let opacity=if glass{(self.settings.integer("GlassOpacity",50).clamp(20,100)*255/100)as u32}else{255};
+        let opacity=menu_behavior::opacity(&self.settings);
         let visible=self.rows.borrow().iter().map(|r|r.id.clone()).collect::<HashSet<_>>();
         self.row_handles.borrow_mut().retain(|id,_|visible.contains(id));
         let bitmap=if searching{self.theme.search_bitmap.as_ref().or(self.theme.main_bitmap.as_ref())}
@@ -1499,7 +1559,7 @@ impl Render for Menu {
         let secondary_width=(layout.style!=MenuStyle::Classic1).then_some(214.+self.theme.padding[2]as f32+16.);
         let background=self.skin_image.get(bitmap,window,secondary_width);
         let mut shell=div().relative().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
-            .bg(rgba(if background.is_some(){0}else{(self.theme.main<<8)|opacity})).text_color(rgb(self.theme.text))
+            .bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.main)<<8)|opacity})).text_color(rgb(self.theme.text))
             .when_some(self.theme.font.clone(),|s,font|s.font_family(font)).when_some(self.theme.font_size,|s,size|s.text_size(px(size)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.handle_menu_key(event,window,cx)));
         if let Some(image)=background{shell=shell.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
@@ -1589,16 +1649,17 @@ impl Render for Menu {
                         this.confirmation=None;
                         if !shell_port::power_available(power,&this.settings){this.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
                         let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
-                        if let Err(e)=shell_port::execute_power(power,hwnd){this.error=Some(e);}else if let Some(h)=&this.hook{h.dismiss();}
+                        if let Err(e)=shell_port::execute_power(power,hwnd,&this.settings){this.error=Some(e);}else if let Some(h)=&this.hook{h.dismiss();}
                         cx.notify();
                     })))));
         }
         if let Some(warning)=self.catalog.warnings.first(){shell=shell.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
         if let Some(error)=&self.error{shell=shell.child(div().text_sm().text_color(rgb(0xffb6a5)).child(error.clone()));}
         if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
+        let picture=self.settings.text("UserPicturePath").map(std::path::PathBuf::from).filter(|p|p.is_file());
         let user=self.settings.text("MenuUsername").filter(|n|!n.trim().is_empty()&&self.settings.style()!=MenuStyle::Win7).unwrap_or_else(||std::env::var("USERNAME").unwrap_or_else(|_|"当前用户".into()));
         shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between()
-            .child(div().flex().items_center().gap_2().child(div().id("user-picture-command").size(px(32.)).role(Role::Button).aria_label("账户头像").cursor_pointer().rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(user.chars().next().unwrap_or('?').to_string())
+            .child(div().flex().items_center().gap_2().child(div().id("user-picture-command").size(px(32.)).role(Role::Button).aria_label("账户头像").cursor_pointer().rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(if let Some(path)=picture{img(path).size(px(32.)).into_any_element()}else{div().child(user.chars().next().unwrap_or('?').to_string()).into_any_element()})
                 .on_click(cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserPictureCommand").unwrap_or_default();this.run_custom(&cmd,cx);})))
                 .child(control("user-name-command",user,false,cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserNameCommand").unwrap_or_default();this.run_custom(&cmd,cx);}))))
             .child(div().flex().gap_2()

@@ -51,8 +51,10 @@ pub fn autostart_enabled()->Result<bool,String>{
     Ok(read(RUN_KEY,RUN_VALUE)?.is_some_and(|s|command("--startup").is_ok_and(|c|s.eq_ignore_ascii_case(&c))))
 }
 pub fn autostart(enable:bool)->Result<(),String>{
-    let settings=runtime_settings::load().map_err(|e|e.to_string())?;
-    if enable&&settings.locked("AutoStart")&&!settings.boolean("AutoStart",true){return Err("组策略禁止登录自启".into());}
+    if enable{
+        let settings=runtime_settings::load().map_err(|e|e.to_string())?;
+        if settings.locked("AutoStart")&&!settings.boolean("AutoStart",true){return Err("组策略禁止登录自启".into());}
+    }
     let expected=command("--startup")?;let old=read(RUN_KEY,RUN_VALUE)?;
     assert_owned(old.as_deref(),&expected)?;
     if enable{return write(RUN_KEY,RUN_VALUE,&expected);}
@@ -68,8 +70,10 @@ pub fn pin_menu_enabled()->Result<bool,String>{
     Ok(true)
 }
 pub fn pin_menu(enable:bool)->Result<(),String>{
-    let settings=runtime_settings::load().map_err(|e|e.to_string())?;
-    if enable&&settings.locked("DisablePinExt")&&settings.boolean("DisablePinExt",false){return Err("组策略禁用资源管理器固定入口".into());}
+    if enable{
+        let settings=runtime_settings::load().map_err(|e|e.to_string())?;
+        if settings.locked("DisablePinExt")&&settings.boolean("DisablePinExt",false){return Err("组策略禁用资源管理器固定入口".into());}
+    }
     let expected=command("--pin-file \"%1\"")?;
     // Validate both registrations before changing either one.
     let mut registered=Vec::new();

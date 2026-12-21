@@ -23,6 +23,8 @@ pub struct RuntimeSettings {
     pub frequent_hidden:BTreeMap<String,u64>,
     /// Original hash-based order lists, keyed by folder identity.
     pub order: BTreeMap<String,Vec<u32>>,
+    /// In-memory custom-menu translation lookup.
+    #[serde(skip)] pub translations:super::translations::Translations,
     /// Live, read-only Open-Shell policy constraints are never saved to user JSON.
     #[serde(skip)] pub policy: BTreeMap<String,PolicyValue>,
 }
@@ -87,6 +89,16 @@ impl RuntimeSettings {
             "MenuItems7"=>Some(SettingValue::Text(custom_menu::default_menu(MenuStyle::Win7,true).into())),
             _=>scalar_default(s),
         }
+    }
+    pub fn refresh_translations(&mut self)->io::Result<()>{
+        self.translations=super::translations::Translations::load(&crate::config_dir()?,&self.text("Language").unwrap_or_default())?;
+        Ok(())
+    }
+    pub fn item_label(&self,item:&MenuItem)->String{
+        if let Some(key)=item.label.as_deref().and_then(|s|s.strip_prefix('$')){
+            if let Some(label)=self.translations.find(key){return label.to_owned();}
+        }
+        super::commands::item_label(item)
     }
     pub fn boolean(&self,name:&str, fallback:bool)->bool {match self.value(name){Some(SettingValue::Bool(v))=>v,_=>fallback}}
     pub fn integer(&self,name:&str,fallback:i64)->i64 {match self.value(name){Some(SettingValue::Int(v))=>v,_=>fallback}}

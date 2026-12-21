@@ -44,6 +44,11 @@ pub fn settings() -> &'static [SettingDeclaration] {
     static DATA: OnceLock<Vec<SettingDeclaration>> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../reference/open-shell/settings.json")).expect("bundled Open-Shell settings declarations"))
 }
+/// Future taskbar integration boundary: retain the upstream declarations
+/// without exposing a setter or activating any taskbar behavior.
+pub fn taskbar_declarations()->impl Iterator<Item=&'static SettingDeclaration>{
+    settings().iter().filter(|s|s.taskbar_visual())
+}
 pub fn standard_commands() -> &'static [StandardCommand] {
     static DATA: OnceLock<Vec<StandardCommand>> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../reference/open-shell/commands.json")).expect("bundled standard command table"))
@@ -68,7 +73,7 @@ mod tests {
         assert_eq!(standard_commands().len(), 58);
         assert_eq!(standard_commands7().len(), 35);
         assert!(settings().iter().any(|s| s.name == "MenuItems7"));
-        assert!(settings().iter().any(|s| s.name == "TaskbarOpacity" && s.taskbar_visual()));
+        assert!(taskbar_declarations().any(|s|s.name=="TaskbarOpacity"));
         assert_eq!(standard("PROGRAMS").unwrap().folders, ["FOLDERID_Programs","FOLDERID_CommonPrograms"]);
         assert_eq!(standard7("pc_settings").unwrap().flags.as_deref(), Some("CStdCommand7::ITEM_SINGLE"));
     }

@@ -15,12 +15,12 @@ mod cascade;
 #[derive(Clone)]
 enum Page {
     Home, Programs, Apps, Recent, Folder(String,Vec<Node>,Vec<MenuItem>,bool), Commands(String,Vec<MenuItem>),
-    Settings, Rename(Node,Entity<InputState>), Recycle(Node), EditSetting(String,String,Entity<InputState>), Backup(Entity<InputState>), Customize(String,Entity<TextareaState>), Jumps(String,Vec<(String,Vec<JumpEntry>)>),
+    Settings, Rename(Node,Entity<InputState>), CreateItem(std::path::PathBuf,Entity<InputState>,Option<Entity<InputState>>), Recycle(Node), EditSetting(String,String,Entity<InputState>), Backup(Entity<InputState>), Customize(String,Entity<TextareaState>), Jumps(String,Vec<(String,Vec<JumpEntry>)>),
 }
 impl Page {
     fn title(&self)->String{match self{
         Self::Home=>"开始".into(),Self::Programs=>"全部程序".into(),Self::Apps=>"全部应用".into(),
-        Self::Recent=>"最近使用".into(),Self::Folder(s,_,_,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),Self::Rename(_,_)=>"重命名".into(),Self::Recycle(_)=>"删除项目".into(),Self::EditSetting(_,title,_)=>title.clone(),Self::Backup(_)=>"设置备份与恢复".into(),Self::Customize(key,_)=>if key.starts_with("SkinOptions"){"皮肤选项".into()}else{"自定义菜单".into()},
+        Self::Recent=>"最近使用".into(),Self::Folder(s,_,_,_)|Self::Commands(s,_)|Self::Jumps(s,_)=>s.clone(),Self::Settings=>"开始菜单设置".into(),Self::Rename(_,_)=>"重命名".into(),Self::CreateItem(_,_,target)=>if target.is_some(){"新建快捷方式".into()}else{"新建文件夹".into()},Self::Recycle(_)=>"删除项目".into(),Self::EditSetting(_,title,_)=>title.clone(),Self::Backup(_)=>"设置备份与恢复".into(),Self::Customize(key,_)=>if key.starts_with("SkinOptions"){"皮肤选项".into()}else{"自定义菜单".into()},
     }}
 }
 #[derive(Clone)]
@@ -36,8 +36,8 @@ impl Render for DragLabel {
 #[derive(Clone)]
 enum RowAction { Node(Node,bool), Command(MenuItem), Search(Entry), Jump(JumpEntry) }
 impl RowAction {
-    fn label(&self)->String {
-        match self {Self::Node(n,_)=>n.name().into(),Self::Command(i)=>commands::item_label(i),Self::Search(e)=>e.name.clone(),Self::Jump(e)=>e.label.clone()}
+    fn label(&self,settings:&RuntimeSettings)->String {
+        match self {Self::Node(n,_)=>n.name().into(),Self::Command(i)=>settings.item_label(i),Self::Search(e)=>e.name.clone(),Self::Jump(e)=>e.label.clone()}
     }
 }
 #[derive(Clone)]
@@ -125,9 +125,10 @@ impl Menu{
                 _=>{}
             }
         });
-        let (settings,save_allowed,error)=match runtime_settings::load(){
+        let (mut settings,save_allowed,error)=match runtime_settings::load(){
             Ok(s)=>(s,true,None),Err(e)=>(RuntimeSettings::default(),false,Some(format!("设置读取失败，保留原文件：{e}"))),
         };
+        let translation_error=settings.refresh_translations().err().map(|e|format!("翻译读取失败：{e}"));
         let (hook,hook_status)=if replace&&save_allowed{
             let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
             match hwnd.ok_or("无法取得窗口句柄".to_string()).and_then(|hwnd|HookSession::start(hwnd,&settings)){
@@ -146,7 +147,7 @@ impl Menu{
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error),backup_notice:None,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
         if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
@@ -237,6 +238,7 @@ impl Menu{
         cx.notify();
     }
     fn update_theme(&mut self){
+        if let Err(e)=self.settings.refresh_translations(){self.error=Some(format!("翻译读取失败：{e}"));}
         match crate::skin_port::load(&self.settings,self.skin_dpi){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
     }
     fn restart_watch(&mut self,cx:&mut Context<Self>){
@@ -361,12 +363,12 @@ impl Menu{
     fn result_sections(&self,cx:&App)->Vec<search_groups::Section>{
         let entries=self.all_results(cx);
         let (collapsed,expanded)=if self.settings.style()==MenuStyle::Win7{
-            let categories=Category::ORDER.iter().filter(|category|entries.iter().any(|e|Category::of(e)==**category)).count().max(1);
+            let categories=search_groups::category_count(&entries,&self.catalog.search_scopes).max(1);
             ((self.search_view_rows/categories).max(3),self.search_view_rows.max(3))
         }else{
             (self.settings.integer("SearchResults",5).clamp(0,100)as usize,self.settings.integer("SearchResultsMax",20).clamp(0,200)as usize)
         };
-        search_groups::sections(entries,collapsed,expanded,self.search_expanded)
+        search_groups::sections_with_scopes(entries,collapsed,expanded,self.search_expanded,&self.catalog.search_scopes)
     }
     fn results(&self,cx:&App)->Vec<Entry>{
         self.result_sections(cx).into_iter().flat_map(|section|section.entries).collect()
@@ -488,7 +490,7 @@ impl Menu{
         if item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){
             self.error=Some("当前 Windows 策略或会话不允许此操作".into());cx.notify();return;
         }
-        let action=commands::resolve(&item);let label=commands::item_label(&item);
+        let action=commands::resolve(&item);let label=self.settings.item_label(&item);
         match action{
             MenuAction::Programs=>self.navigate(Page::Programs,cx),
             MenuAction::Apps=>self.navigate(Page::Apps,cx),
@@ -552,6 +554,23 @@ impl Menu{
             field.update(cx,|state,cx|{state.set_value(name.as_str(),window,cx);state.focus(window,cx);});
             self.navigate(Page::Rename(node,field),cx);
         }else{self.navigate(Page::Recycle(node),cx);}
+    }
+    fn prepare_create_item(&mut self,node:Node,shortcut:bool,window:&mut Window,cx:&mut Context<Self>){
+        let Some(directory)=std::path::Path::new(node.target()).parent().filter(|p|p.is_absolute()&&p.is_dir()).map(std::path::Path::to_path_buf)else{return;};
+        let name=cx.new(|cx|InputState::new(window,cx).placeholder("名称"));
+        let target=shortcut.then(||cx.new(|cx|InputState::new(window,cx).placeholder("快捷方式目标（完整路径）")));
+        self.navigate(Page::CreateItem(directory,name,target),cx);
+    }
+    fn create_menu_item(&mut self,directory:std::path::PathBuf,name:String,target:Option<String>,cx:&mut Context<Self>){
+        let ticket=self.folder_ticket;
+        let task=cx.background_spawn(async move{shell_port::create_menu_item(&directory,&name,target.as_deref())});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                match result{Ok(())=>{if this.folder_ticket==ticket&&matches!(this.page,Page::CreateItem(..)){this.back(cx);}this.refresh(cx);},Err(e)=>this.error=Some(e)}
+                cx.notify();
+            });
+        }).detach();
     }
     fn execute_file_edit(&mut self,node:Node,edit:shell_port::FileEdit,cx:&mut Context<Self>){
         self.back(cx);
@@ -683,7 +702,7 @@ impl Menu{
     fn handle_menu_key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
         let key=event.keystroke.key.as_str();
         let modifiers=event.keystroke.modifiers;
-        let is_editor=matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
+        let is_editor=matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
         let query=self.search.read(cx).value().to_string();
         let search_enabled=self.settings.integer("SearchBox",1)!=0;
         let searching=search_enabled&&!query.trim().is_empty()&&!is_editor;
@@ -734,7 +753,7 @@ impl Menu{
             let mut chars=key.chars();
             if let Some(c)=chars.next().filter(|c|c.is_alphabetic()&&chars.next().is_none()){
                 let labels=rows.iter().map(|r|{
-                    if r.id.starts_with("recent-")&&self.settings.integer("RecentProgKeys",3)!=1{None}else{Some(r.action.label())}
+                    if r.id.starts_with("recent-")&&self.settings.integer("RecentProgKeys",3)!=1{None}else{Some(r.action.label(&self.settings))}
                 }).collect::<Vec<_>>();
                 let labels=labels.iter().map(|label|label.as_deref()).collect::<Vec<_>>();
                 if let Some(action)=navigation::select_mnemonic(&labels,current,c){
@@ -866,7 +885,7 @@ impl Menu{
             return row.into_any_element();
         }
         if item.is_command("search_box")||item.command.as_deref().is_some_and(|cmd|!shell_port::command_available(cmd,&self.settings)){return div().into_any_element();}
-        let label=navigation::display_label(&commands::item_label(item));let item=item.clone();let hover_item=item.clone();let submenu=!item.has_flag("NOEXPAND")&&(!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_)));
+        let label=navigation::display_label(&self.settings.item_label(item));let item=item.clone();let hover_item=item.clone();let submenu=!item.has_flag("NOEXPAND")&&(!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_)));
         let id=format!("{id}-{}",item.name);
         let (focus,anchor)=self.row_focus(&id,column,RowAction::Command(item.clone()),cx);
         if item.is_command("shutdown_box")&&item.has_flag("SPLIT")&&submenu{
@@ -885,7 +904,7 @@ impl Menu{
     }
     fn set(&mut self,key:&str,value:SettingValue,cx:&mut Context<Self>){
         match self.settings.set(key,value){Ok(())=>{
-            if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"){self.update_theme();}
+            if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"|"Language"){self.update_theme();}
             if key=="PinnedItemsPath"{self.restart_watch(cx);}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
@@ -1046,7 +1065,7 @@ impl Menu{
                     this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
                 }))));
         }
-        for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
+        for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
             let mut row=div().w_full().flex().items_center().justify_between().child(label);
@@ -1104,6 +1123,18 @@ impl Menu{
         }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
             for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
         }))));
+        let language=self.settings.text("Language").unwrap_or_default();
+        panel=panel.child(div().text_lg().child("自定义菜单翻译"))
+            .child(div().flex().items_center().gap_2().child(if language.is_empty(){"zh-CN".to_string()}else{language})
+                .child(control("language-edit","语言代码",false,cx.listener(|this,_,window,cx|{
+                    let value=this.settings.text("Language").unwrap_or_default();
+                    let field=cx.new(|cx|InputState::new(window,cx).placeholder("zh-CN / en-US"));
+                    field.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting("Language".into(),"翻译文件语言代码".into(),field),cx);
+                })))
+                .child(control("language-folder","打开配置目录",false,cx.listener(|this,_,_,cx|{
+                    if let Ok(dir)=ruststart::config_dir(){this.launch(&dir.to_string_lossy(),None,false,cx);}
+                }))));
         let logging=self.settings.log_categories!=0;
         panel=panel.child(div().text_lg().child("诊断")).child(div().flex().items_center().gap_2()
             .child(control("diagnostic-toggle",if logging{"停止诊断记录"}else{"开启诊断记录"},logging,cx.listener(move|this,_,_,cx|{
@@ -1131,7 +1162,7 @@ impl Render for Menu {
         self.search_view_rows=((height-140.)/40.).floor().max(3.) as usize;
         let glass=self.settings.boolean("EnableGlass",true);
         if self.glass_state!=Some(glass){window.set_background_appearance(if glass{WindowBackgroundAppearance::Blurred}else{WindowBackgroundAppearance::Opaque});self.glass_state=Some(glass);}
-        let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty()&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
+        let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty()&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
         let layout=self.settings.menu();
         self.rows.borrow_mut().clear();
         let mut body=div().id("menu-body").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll();
@@ -1143,7 +1174,7 @@ impl Render for Menu {
             for section in sections{
                 let category=section.category;
                 let expanded=self.search_expanded==Some(category);
-                let mut heading=div().flex().items_center().justify_between().px_2().py_1().text_sm().child(category.label());
+                let mut heading=div().flex().items_center().justify_between().px_2().py_1().text_sm().child(category.label(&self.catalog.search_scopes));
                 if section.total>section.entries.len()||expanded{
                     heading=heading.child(control(format!("category-{category:?}"),if expanded{"收起".into()}else{format!("展开（{}）",section.total)},expanded,cx.listener(move|this,_,_,cx|{
                         this.search_expanded=if expanded{None}else{Some(category)};this.selected=0;this.scroll.set_offset(point(px(0.),px(0.)));cx.notify();
@@ -1237,6 +1268,16 @@ impl Render for Menu {
                         .child(control("rename-confirm","确认重命名",true,cx.listener(move|this,_,_,cx|{
                             let value=field2.read(cx).value().to_string();
                             this.execute_file_edit(node.clone(),shell_port::FileEdit::Rename(value),cx);
+                        }))));
+                }
+                Page::CreateItem(directory,name,target)=>{
+                    let directory=directory.clone();let name_field=name.clone();let target_field=target.clone();
+                    body=body.child(div().flex().flex_col().gap_3().p_3().child(directory.to_string_lossy().into_owned())
+                        .child(Input::new(name)).when_some(target.as_ref(),|d,t|d.child(Input::new(t)))
+                        .child(control("create-item","创建",true,cx.listener(move|this,_,_,cx|{
+                            let name=name_field.read(cx).value().to_string();
+                            let target=target_field.as_ref().map(|field|field.read(cx).value().to_string());
+                            this.create_menu_item(directory.clone(),name,target,cx);
                         }))));
                 }
                 Page::Recycle(node)=>{
@@ -1366,7 +1407,7 @@ impl Render for Menu {
         if !searching&&!matches!(self.page,Page::Home)&&!self.inline_programs(){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
-        if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Customize(_, _)|Page::Backup(_)){
+        if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Customize(_, _)|Page::Backup(_)){
             shell=shell.child(Input::new(&self.search));
         }
         shell=shell.child(body);
@@ -1387,6 +1428,12 @@ impl Render for Menu {
             if self.recent().iter().any(|n|n.target().eq_ignore_ascii_case(node.target())){
                 let n=node.clone();
                 actions=actions.child(control("recent-remove","从最近使用移除",false,cx.listener(move|this,_,_,cx|this.remove_recent(&n,cx))));
+            }
+            if shell_port::editable(node.target())&&self.settings.boolean("ShowNewFolder",true){
+                let folder=node.clone();let link=node.clone();
+                actions=actions.child(div().flex().gap_2()
+                    .child(control("context-new-folder","新建文件夹",false,cx.listener(move|this,_,window,cx|this.prepare_create_item(folder.clone(),false,window,cx))))
+                    .child(control("context-new-link","新建快捷方式",false,cx.listener(move|this,_,window,cx|this.prepare_create_item(link.clone(),true,window,cx)))));
             }
             if shell_port::editable(node.target()){
                 let n=node.clone();let d=node.clone();

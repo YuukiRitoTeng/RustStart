@@ -30,3 +30,20 @@ jobs:
         run: cargo +stable test --all-targets
       - name: Validate optimized build
         run: cargo +stable build --release
+      - name: Package the tested Windows binary
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path dist | Out-Null
+          Copy-Item target/release/ruststart.exe dist/
+          Copy-Item packaging/install.ps1 dist/
+          Copy-Item reference/open-shell/LICENSE dist/Open-Shell-LICENSE.txt
+          (Get-FileHash dist/ruststart.exe -Algorithm SHA256).Hash | Set-Content dist/ruststart.exe.sha256 -Encoding ascii
+      - name: Exercise install, upgrade, uninstall on CI
+        shell: pwsh
+        run: ./packaging/smoke.ps1 -PackageDirectory (Resolve-Path dist)
+      - name: Archive tested build (not a public release)
+        uses: actions/upload-artifact@v4
+        with:
+          name: RustStart-Windows-x64
+          path: dist/
+          if-no-files-found: error

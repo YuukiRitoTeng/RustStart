@@ -196,7 +196,7 @@ impl Popup{
         if self.settings.boolean("EnableAccelerators",true)&&(!self.settings.boolean("AltAccelerators",false)||modifiers.alt){
             let mut chars=k.chars();
             if let Some(c)=chars.next().filter(|c|c.is_alphabetic()&&chars.next().is_none()){
-                let labels=rows.iter().map(|&i|self.rows[i].label()).collect::<Vec<_>>();
+                let labels=rows.iter().map(|&i|self.rows[i].label(&self.settings)).collect::<Vec<_>>();
                 let labels=labels.iter().map(|s|Some(s.as_str())).collect::<Vec<_>>();
                 if let Some(action)=navigation::select_mnemonic(&labels,current,c){
                     use navigation::MnemonicAction::*;
@@ -240,7 +240,7 @@ impl Render for Popup{
                 if item.kind==ItemKind::Separator{column=column.child(div().h(px(1.)).my_1().bg(rgba(0xadc8cb55)));continue;}
                 if item.kind!=ItemKind::Command||!visible_command(item,&self.settings){continue;}
             }
-            let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&commands::item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
+            let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&self.settings.item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
             let action=action.clone();let over=expandable(&action,&self.settings);
             let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
             let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::Button).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(30.)).px_2().py_1().rounded_md().cursor_pointer()
@@ -291,7 +291,7 @@ impl Menu {
         let mut spec=match action{
             RowAction::Node(node,_)=>Spec::folder(node.name().to_owned(),node.roots(),Vec::new(),false),
             RowAction::Command(item)=>{
-                let label=commands::item_label(item);
+                let label=self.settings.item_label(item);
                 match commands::resolve(item){
                     MenuAction::Programs=>{
                         let mut nodes=self.catalog.programs.clone();

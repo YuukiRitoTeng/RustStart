@@ -122,6 +122,7 @@ pub struct Catalog{
     pub warnings:Vec<String>,
     pub new_targets:HashSet<String>,
     pub modern_settings:Vec<ruststart::openshell::modern_settings::ModernSetting>,
+    pub search_scopes:Vec<ruststart::openshell::search_groups::Scope>,
 }
 fn appid(item:&IShellItem)->Option<String>{
     let item:IShellItem2=item.cast().ok()?;
@@ -303,9 +304,34 @@ pub fn migrate_source_pins()->Result<(usize,usize),String>{
 fn roots_to_strings(r:ruststart::openshell::menu_history::MenuRoots)->Vec<String>{
     std::iter::once(r.primary).chain(r.secondary).map(|p|p.to_string_lossy().into_owned()).collect()
 }
+fn library_scopes()->Result<Vec<ruststart::openshell::search_groups::Scope>,String>{
+    use ruststart::openshell::search_groups::Scope;
+    let libraries=folder(&FOLDERID_Libraries)?;
+    let entries:IEnumShellItems=result(unsafe{libraries.BindToHandler(None,&BHID_EnumItems)})?;
+    let mut scopes=Vec::new();
+    loop{
+        let mut row=[None];let mut count=0;
+        result(unsafe{entries.Next(&mut row,Some(&mut count))})?;
+        if count==0{break;}
+        let Some(item)=row[0].take()else{continue;};
+        let Some(name)=display(&item,SIGDN_NORMALDISPLAY)else{continue;};
+        let Ok(library):Result<IShellLibrary,_>=(unsafe{CoCreateInstance(&ShellLibrary,None,CLSCTX_INPROC_SERVER)})else{continue;};
+        if unsafe{library.LoadLibraryFromItem(&item,0)}.is_err(){continue;}
+        let Ok(folders):Result<IShellItemArray,_>=(unsafe{library.GetFolders(LFF_FORCEFILESYSTEM)})else{continue;};
+        let mut roots=Vec::new();
+        for index in 0..unsafe{folders.GetCount()}.unwrap_or(0){
+            if let Ok(folder)=unsafe{folders.GetItemAt(index)}{
+                if let Some(path)=display(&folder,SIGDN_FILESYSPATH){roots.push(path);}
+            }
+        }
+        if !roots.is_empty(){scopes.push(Scope{name,roots});}
+    }
+    Ok(scopes)
+}
 pub fn discover(settings:RuntimeSettings)->Result<Catalog,String>{
     let _apartment=Apartment::new()?;
     let mut catalog=Catalog::default();
+    if settings.boolean("SearchCategories",true){catalog.search_scopes=library_scopes().unwrap_or_default();}
     let pins=pin_folders(&settings)?;
     if settings.pinned_mode()==PinnedMode::DedicatedFolder{fs::create_dir_all(&pins.dedicated).map_err(|e|e.to_string())?;}
     let roots=roots_to_strings(pins.menu_roots(settings.pinned_mode(),false,!restricted(REST_NOCOMMONGROUPS)));
@@ -445,6 +471,30 @@ pub fn drop_files(paths:&[PathBuf],destination:&Path,effect:DropEffect)->Result<
     result(unsafe{operation.PerformOperations()})?;
     if result(unsafe{operation.GetAnyOperationsAborted()})?.as_bool(){Err("文件操作已取消或未全部完成".into())}else{Ok(())}
 }
+/// MenuCommands::CMD_NEWFOLDER/CMD_NEWSHORTCUT: create a sibling item
+/// in the current real Shell directory without overwriting another entry.
+pub fn create_menu_item(directory:&Path,name:&str,target:Option<&str>)->Result<(),String>{
+    if !directory.is_absolute()||!directory.is_dir(){return Err("目标文件夹不存在".into());}
+    if name.is_empty()||name.encode_utf16().count()>240||name.ends_with([' ','.'])||name.chars().any(|c|c.is_control()||"<>:\"/\\|?*".contains(c))||matches!(name,"."|".."){
+        return Err("文件名无效".into());
+    }
+    match target{
+        None=>fs::create_dir(directory.join(name)).map_err(|e|e.to_string()),
+        Some(target)=>{
+            if target.trim().is_empty()||target.contains('\0'){return Err("快捷方式目标无效".into());}
+            let _apartment=Apartment::new()?;
+            let filename=if name.to_ascii_lowercase().ends_with(".lnk"){name.to_owned()}else{format!("{name}.lnk")};
+            let destination=directory.join(filename);
+            // Reserve the exact filename; IPersistFile never overwrites an
+            // already existing user shortcut.
+            drop(fs::OpenOptions::new().write(true).create_new(true).open(&destination).map_err(|e|e.to_string())?);
+            let created=create_shortcut(target,&destination);
+            if created.is_err(){let _=fs::remove_file(&destination);}
+            created
+        }
+    }
+}
+
 #[derive(Clone,Debug)]
 pub enum FileEdit{Rename(String),Recycle}
 pub fn editable(target:&str)->bool{
@@ -862,6 +912,13 @@ mod tests {
         edit_file(&dest.join("示例.txt").to_string_lossy(),FileEdit::Rename("重命名.txt".into())).unwrap();
         assert!(dest.join("重命名.txt").is_file());
         assert!(!dest.join("示例.txt").exists());
+        create_menu_item(&dest,"新建目录",None).unwrap();
+        assert!(dest.join("新建目录").is_dir());
+        assert!(create_menu_item(&dest,"新建目录",None).is_err());
+        assert!(create_menu_item(&dest,"..",None).is_err());
+        create_menu_item(&dest,"新建链接",Some(&source.to_string_lossy())).unwrap();
+        assert!(dest.join("新建链接.lnk").is_file());
+        assert!(create_menu_item(&dest,"新建链接",Some(&source.to_string_lossy())).is_err());
     }
     #[test]
     fn real_shell_shortcut_round_trip_in_isolated_temporary_directory(){

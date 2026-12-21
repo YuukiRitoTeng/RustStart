@@ -82,6 +82,7 @@ struct Menu {
     search_warning:Option<String>,
     search_ticket:Arc<AtomicU64>,
     autocomplete_cache:shell_port::AutocompleteCache,
+    autocomplete_preview:Option<String>,
     folder_ticket:u64,
     catalog_ticket:u64,
     last_refresh:Option<Instant>,
@@ -134,7 +135,11 @@ impl Menu{
         let search=cx.new(|cx|InputState::new(window,cx).placeholder("搜索程序、文件或设置"));
         let sub=cx.subscribe_in(&search,window,|this,_,event:&InputEvent,_,cx|{
             match event{
-                InputEvent::Change=>{this.close_popups_from(0,cx);this.selected=0;this.search_expanded=None;this.context=None;this.start_search(cx);}
+                InputEvent::Change=>{
+                    let value=this.search.read(cx).value().to_string();
+                    if this.autocomplete_preview.as_deref()==Some(value.as_str()){cx.notify();return;}
+                    this.autocomplete_preview=None;this.close_popups_from(0,cx);this.selected=0;this.search_expanded=None;this.context=None;this.start_search(cx);
+                }
                 InputEvent::PressEnter{..}=>{
                     let query=this.search.read(cx).value().to_string();
                     if !query.trim().is_empty(){
@@ -165,7 +170,7 @@ impl Menu{
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),scroll_epoch:0,rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),icon_queue:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
-            context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),
+            context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),autocomplete_preview:None,
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
         if this.settings.boolean("Update",true){this.check_updates(false,cx);}
@@ -351,6 +356,13 @@ impl Menu{
         cx.spawn(async move|this,cx|{
             let result=task.await;let _=this.update(cx,|this,cx|{if this.icon_queue.complete(generation,result){if this.settings.boolean("PreCacheIcons",true){this.load_icons(cx);}cx.notify();}});
         }).detach();
+    }
+    fn preview_autocomplete(&mut self,entry:&Entry,window:&mut Window,cx:&mut Context<Self>){
+        // Update the edit box without issuing a new search: upstream
+        // UpdateAutoComplete preserves the current result set on arrow keys.
+        let path=entry.target.clone();
+        self.autocomplete_preview=Some(path.clone());
+        self.search.update(cx,|state,cx|state.set_value(path.as_str(),window,cx));
     }
     fn start_search(&mut self,cx:&mut Context<Self>){
         let query=self.search.read(cx).value().to_string();
@@ -887,7 +899,9 @@ impl Menu{
             let entry=current.and_then(|i|match &rows[i].action{RowAction::Search(e)=>Some(e.clone()),_=>None}).or_else(||self.results(cx).get(self.selected).cloned());
             if let Some(entry)=entry{
                 let path=entry.target;
+                let already_previewed=self.autocomplete_preview.take().is_some();
                 self.search.update(cx,|state,cx|{state.set_value(path.as_str(),window,cx);state.focus(window,cx);});
+                if already_previewed{self.selected=0;self.start_search(cx);}
                 cx.stop_propagation();return;
             }
         }
@@ -952,11 +966,12 @@ impl Menu{
                 if let Some(node)=self.recent().get(index).cloned(){self.launch(node.target(),None,false,cx);cx.stop_propagation();return;}
             }
         }
-        if searching&&current.is_none()&&matches!(key,"up"|"down"){
-            let count=self.results(cx).len();
+        if searching&&current.is_none()&&matches!(key,"up"|"down"|"pageup"|"pagedown"){
+            let results=self.results(cx);let count=results.len();
             if count>0{
-                self.selected=if key=="up"{(self.selected.min(count-1)+count-1)%count}else{(self.selected+1)%count};
+                self.selected=match key{"up"=>(self.selected.min(count-1)+count-1)%count,"pageup"=>self.selected.saturating_sub(self.search_view_rows),"pagedown"=>(self.selected+self.search_view_rows).min(count-1),_=>(self.selected+1)%count};
                 if let Some(row)=rows.iter().find(|r|r.id.starts_with(&format!("result-{}-",self.selected))){row.anchor.scroll_to(window,cx);}
+                if self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some(){if let Some(entry)=results.get(self.selected){self.preview_autocomplete(entry,window,cx);}}
             }
             cx.stop_propagation();cx.notify();return;
         }
@@ -997,7 +1012,9 @@ impl Menu{
         }
         let columns=rows.iter().map(|r|r.column).collect::<Vec<_>>();
         if let Some(i)=navigation::select(&columns,current,direction){
-            let row=&rows[i];row.focus.focus(window,cx);row.anchor.scroll_to(window,cx);cx.stop_propagation();cx.notify();
+            let row=&rows[i];row.focus.focus(window,cx);row.anchor.scroll_to(window,cx);
+            if searching&&self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some(){if let RowAction::Search(entry)=&row.action{self.preview_autocomplete(entry,window,cx);}}
+            cx.stop_propagation();cx.notify();
         }else if direction==Direction::Left&&!matches!(self.page,Page::Home){self.back(cx);self.menu_focus.focus(window,cx);cx.stop_propagation();}
     }
     fn icon_size(&self,key:&str,default:f32)->f32{

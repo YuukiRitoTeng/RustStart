@@ -72,6 +72,7 @@ jobs:
           PYCODE
           git fetch --no-tags origin rewrite/open-shell
           test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
+          grep -Fq "**状态：移植完成**" docs/open-shell-port.md || { echo "Source parity audit is not complete"; exit 1; }
       - uses: actions/download-artifact@v4
         with:
           name: RustStart-Windows-x64

@@ -2,7 +2,7 @@
 //! GPUI consumes text and image resources; no skin DLL code executes.
 use crate::shell_port::wide;
 use ruststart::openshell::{skin::{self,Theme},skin_bitmap::{Background,Raster,decode_dib},settings_text::{SettingsText,tokens},runtime_settings::RuntimeSettings,custom_menu::MenuStyle};
-use std::{fs,path::{Path,PathBuf},sync::Arc};
+use std::{fs,path::{Path,PathBuf},sync::{Arc,OnceLock},collections::HashMap};
 use gpui_kit::{RenderImage,Window};
 use windows::{core::{PCSTR,PCWSTR,w},Win32::{Foundation::{HMODULE,FreeLibrary},Globalization::{MultiByteToWideChar,CP_ACP,MULTI_BYTE_TO_WIDE_CHAR_FLAGS},System::LibraryLoader::*}};
 fn decode(bytes:&[u8])->Result<String,String>{
@@ -93,6 +93,18 @@ pub fn programs_skin(settings:&RuntimeSettings,window_dpi:u32)->Result<Option<Th
     if settings.text("SkinA").is_none_or(|s|s.trim().is_empty()){return Ok(None);}
     load_variant(settings,window_dpi,("SkinA","SkinVariationA","SkinOptionsA"),false).map(Some)
 }
+#[derive(serde::Deserialize)]
+struct BuiltinSkin{description:String,images:HashMap<String,Vec<u8>>}
+fn immersive(win7:bool)->&'static BuiltinSkin{
+    static CLASSIC:OnceLock<BuiltinSkin>=OnceLock::new();
+    static WIN7:OnceLock<BuiltinSkin>=OnceLock::new();
+    if win7{WIN7.get_or_init(||serde_json::from_str(include_str!("../reference/open-shell/skins/Immersive7.json")).expect("bundled Immersive7"))}
+    else{CLASSIC.get_or_init(||serde_json::from_str(include_str!("../reference/open-shell/skins/Immersive.json")).expect("bundled Immersive"))}
+}
+pub fn builtin_options(style:MenuStyle,options:&str)->Vec<skin::SkinControl>{
+    let flags=if style==MenuStyle::Classic1{vec![]}else{vec!["TWO_COLUMNS"]};
+    skin::bool_controls(&immersive(style==MenuStyle::Win7).description,options,&flags)
+}
 fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&str),win7:bool)->Result<Theme,String>{
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_DIGITIZER};
     let system_touch=settings.boolean("EnableTouch",true)&&(unsafe{GetSystemMetrics(SM_DIGITIZER)}&1!=0);
@@ -100,7 +112,7 @@ fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&s
     let (name,variation,options)=skin_keys;
     let name=settings.text(name).unwrap_or_default();
     let name=name.trim();
-    if name.is_empty(){return Ok(default_theme());}
+    let builtin=(name.is_empty()||name.eq_ignore_ascii_case("Immersive")||name=="Windows Aero")&&skin_keys.0!="SkinA";
     let dir=ruststart::config_dir().map_err(|e|e.to_string())?.join("Skins");
     let variation=settings.text(variation).unwrap_or_default();
     let options=settings.text(options).unwrap_or_default();
@@ -111,10 +123,12 @@ fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&s
     };
     // The native Open-Shell built-in binary skins are not bundled. The
     // independent GPUI theme remains usable if users have not installed one.
-    if !path.exists()&&name=="Windows Aero"{return Ok(default_theme());}
+    if !builtin&&!path.exists()&&name=="Windows Aero"{return Ok(default_theme());}
     let mut body;
     let resource;
-    if path.extension().is_some_and(|s|s.eq_ignore_ascii_case("txt")){
+    if builtin&&(name.is_empty()||!path.is_file()){
+        resource=None;body=immersive(win7).description.clone();
+    }else if path.extension().is_some_and(|s|s.eq_ignore_ascii_case("txt")){
         resource=None;
         body=decode(&fs::read(&path).map_err(|e|e.to_string())?)?;
         if let Some(id)=skin::variation_id(&body,&variation).filter(|id|*id>1){
@@ -137,10 +151,19 @@ fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&s
     let flags=skin::environment_flags(dpi,touch,settings.integer("SearchBox",1)!=0,skin_keys.0!="SkinA"&&settings.style()!=MenuStyle::Classic1);
     let evaluated=skin::evaluate(&body,&options,&flags);
     let palette=(body.contains('$')||options.contains('$')).then(Palette::current).flatten();
-    let lookup=|name:&str|system_color(name).or_else(||palette.as_ref()?.lookup(name));
+    let lookup=|name:&str|system_color(name).or_else(||palette.as_ref().and_then(|p|p.lookup(name)));
+    // Skin uses text/background colors as mask tints, not as solid hover fills.
+
     let mut theme=skin::theme_from_settings_with(&evaluated.settings,&lookup);
     theme.touch=touch;
     let values=evaluated.settings;
+    if builtin{
+        let blend=|a:u32,b:u32|{let c=|shift:u32|((((a>>shift)&255)*4+((b>>shift)&255))/5)<<shift;c(16)|c(8)|c(0)};
+        if let Some(rgb)=lookup("ImmersiveSystemBackground").or_else(||lookup("StartBackground")){theme.main=rgb;theme.secondary=rgb;theme.submenu=rgb;}
+        theme.selection=blend(theme.main,theme.text);theme.selection_text=theme.text;
+        theme.secondary_selection=blend(theme.secondary,theme.secondary_text);theme.secondary_selection_text=theme.secondary_text;
+        theme.submenu_selection=blend(theme.submenu,theme.submenu_text);theme.submenu_selection_text=theme.submenu_text;
+    }
     let load_bitmap=|value:&str|{
         if let Some(index)=value.strip_prefix('@'){
             let index=index.parse::<usize>().map_err(|e|e.to_string())?;
@@ -151,6 +174,9 @@ fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&s
             return if bytes.starts_with(b"BM"){decode_dib(&bytes)}else{decode_png(&bytes)};
         }
         let id=value.parse::<u16>().map_err(|e|e.to_string())?;
+        if builtin&&(name.is_empty()||!path.is_file()){
+            return decode_png(immersive(win7).images.get(&id.to_string()).ok_or_else(||format!("内置皮肤资源 {id} 不存在"))?);
+        }
         match &resource{
             Some(resource)=>resource.bitmap(id),
             None=>{
@@ -210,6 +236,31 @@ fn background(settings:&SettingsText,name:&str,base:&str,opacity:&str,fallback:u
         alpha:settings.find(opacity).is_some_and(|s|!s.eq_ignore_ascii_case("solid")),
     }))
 }
+/// Read the current account picture through the same guarded Shell fallback
+/// used in MenuPaint.cpp. No account or registry state is changed.
+pub fn user_picture()->Option<PathBuf>{
+    static PATH:OnceLock<Option<PathBuf>>=OnceLock::new();
+    PATH.get_or_init(||{
+        let module=unsafe{GetModuleHandleW(w!("shell32.dll"))}.ok()?;
+        let proc=unsafe{GetProcAddress(module,PCSTR(261usize as *const u8))}?;
+        type UserPicture=unsafe extern "system" fn(PCWSTR,u32,*mut u16,u32)->windows::core::HRESULT;
+        let get:UserPicture=unsafe{std::mem::transmute(proc)};
+        let mut buffer=[0u16;260];
+        if unsafe{get(PCWSTR::null(),0x80000000,buffer.as_mut_ptr(),buffer.len() as u32)}.is_err(){return None;}
+        let end=buffer.iter().position(|v|*v==0).unwrap_or(buffer.len());
+        let path=PathBuf::from(String::from_utf16_lossy(&buffer[..end]));
+        path.is_file().then_some(path)
+    }).clone()
+}
+/// Original Open-Shell style chooser IMAGE resources (not a recreated mock).
+pub fn style_preview(index:usize)->Option<(Arc<RenderImage>,f32,f32)>{
+    static PREVIEWS:OnceLock<Vec<Vec<u8>>> =OnceLock::new();
+    let images=PREVIEWS.get_or_init(||serde_json::from_str(include_str!("../reference/open-shell/skins/style-previews.json")).expect("bundled style chooser"));
+    let mut bitmap=decode_png(images.get(index)?).ok()?;
+    for p in bitmap.rgba.chunks_exact_mut(4){p.swap(0,2);}
+    let pixels=image::RgbaImage::from_raw(bitmap.width,bitmap.height,bitmap.rgba)?;
+    Some((Arc::new(RenderImage::new(vec![image::Frame::new(pixels)])),bitmap.width as f32,bitmap.height as f32))
+}
 #[derive(Default)]
 pub struct BitmapCache{
     cached:Option<(Arc<Raster>,[u32;3],Arc<RenderImage>)>,
@@ -239,6 +290,22 @@ impl BitmapCache{
 mod tests{
     use super::*;
     use ruststart::openshell::runtime_settings::SettingValue;
+    #[test]
+    fn native_default_skin_all_three_styles_and_dpis(){
+        for style in 0..=2{
+            let mut settings=RuntimeSettings::default();
+            settings.set("MenuStyle",SettingValue::Int(style)).unwrap();
+            for dpi in [96,120,144,192]{
+                let theme=load(&settings,dpi).unwrap_or_else(|e|panic!("style {style}, DPI {dpi}: {e}"));
+                assert!(theme.main_bitmap.is_some(),"style {style}, DPI {dpi}");
+                assert!(theme.submenu_bitmap.is_some());
+                assert_eq!(theme.font.as_deref(),Some("Segoe UI"));
+                let bitmap=theme.main_bitmap.unwrap();
+                assert_eq!(bitmap.render(420,520,Some(260),None).unwrap().rgba.len(),420*520*4);
+            }
+            assert!(style_preview(style as usize).is_some());
+        }
+    }
     #[test]
     fn native_skin_loads_variant_custom_png_and_monitor_conditions(){
         let directory=std::env::temp_dir().join(format!("RustStart-skin-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));

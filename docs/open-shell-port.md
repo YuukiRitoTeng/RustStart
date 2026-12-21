@@ -6,7 +6,7 @@ v0.1.0-preview.1 是可回退的实验记录，不是移植完成版本。
 基准：[Open-Shell v4.4.198](https://github.com/Open-Shell/Open-Shell-Menu/releases/tag/v4.4.198)，
 commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 [`reference/open-shell/`](../reference/open-shell/README.md)。原始 C++ 不作为运行时依赖，
-所有运行时代码采用 Rust，界面采用 GPUI。保留功能行为，使用独立的透明菜单视觉风格。
+所有运行时代码采用 Rust，界面采用 GPUI。保留功能行为，主菜单默认使用源项目的 Immersive / Immersive7 开源皮肤。
 
 ## 不变的范围
 
@@ -120,3 +120,10 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 - 当前安装器只在可识别的 per-user 安装中启用自动更新。便携版本用正式 Release 页面手动升级；若仓库不公开，需要可访问的发行下载通道，不能在客户端嵌入 GitHub 私有 token。
 
 在上列核心差异完成或经明确范围确认前，不创建正式 tag/Release。CI 全绿只证明代码测试通过。
+
+## GPUI 界面重构记录
+
+- 恢复源码菜单的经典单列、经典双列、Win7 双列主菜单项目顺序和分栏。固定项纵向排列；搜索框、程序入口和关机按钮按原始菜单定义 放置；右键空白处保留设置、系统开始菜单和退出。
+- 引入原版 Immersive/Immersive7 的源码皮肤描述和主菜单/子菜单背景资源，以及选择菜单样式的三张原始预览图。资源许可见 reference/open-shell/LICENSE。
+- 设置页按 IDD_SETTINGS / IDD_STYLESETTINGS 的源布局组织：选择样式、基本/全部设置、搜索、多行选项卡、备份、确定、取消。保留现有配置、菜单编辑与迁移操作；未移植的 Windows 原生菜单 / 现代界面选项只读标记，不伪装成有效开关。
+- 未宣称完成像素级或全部设置行为对等：其余内置皮肤、源皮肤图标框/箭头/分割选择等绘制资源、全部源控件和 Windows 桌面实际交互仍需移植或验收。任务栏与开始按钮外观仍保持原生。

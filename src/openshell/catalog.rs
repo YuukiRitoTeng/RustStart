@@ -44,6 +44,12 @@ pub fn settings() -> &'static [SettingDeclaration] {
     static DATA: OnceLock<Vec<SettingDeclaration>> = OnceLock::new();
     DATA.get_or_init(|| serde_json::from_str(include_str!("../../reference/open-shell/settings.json")).expect("bundled Open-Shell settings declarations"))
 }
+/// Localized UI may override the source English resource label.
+pub fn setting_label(setting:&SettingDeclaration)->String{
+    static LABELS:OnceLock<std::collections::HashMap<String,String>>=OnceLock::new();
+    let labels=LABELS.get_or_init(||serde_json::from_str(include_str!("../../reference/open-shell/setting-labels.json")).expect("bundled source string table"));
+    setting.declaration.split(',').next().and_then(|s|labels.get(s.trim())).cloned().unwrap_or_else(||setting.name.clone())
+}
 /// Future taskbar integration boundary: retain the upstream declarations
 /// without exposing a setter or activating any taskbar behavior.
 pub fn taskbar_declarations()->impl Iterator<Item=&'static SettingDeclaration>{

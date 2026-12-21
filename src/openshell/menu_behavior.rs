@@ -13,16 +13,22 @@ pub fn hover_delay(settings:&RuntimeSettings,system_delay:u32,programs:bool,spli
     let ratio=if programs{settings.integer("ProgramsMenuDelay",200)}else if split{settings.integer("SplitMenuDelay",200)}else{100};
     (if main==0&&(programs||split){100}else{main} * ratio.clamp(0,1000)/100).clamp(0,5000) as u64
 }
+/// Source MenuContainer uses the font's average character width, not the
+/// maximum column width as a fixed size. GPUI uses a logical-pixel estimate.
+pub fn secondary_width(settings:&RuntimeSettings,font:f32)->f32{
+    let avg=(font*0.52).clamp(5.,14.);
+    if settings.style()==MenuStyle::Classic1{0.}else{(avg*22.+24.).clamp(140.,300.)}
+}
 pub fn root_size(settings:&RuntimeSettings,font:f32)->(i32,i32){
-    let char_width=(font*0.65).clamp(5.,20.);
-    let classic_width=(settings.integer("MaxMainMenuWidth",60).clamp(20,180) as f32*char_width+72.).round() as i32;
+    let char_width=(font*0.52).clamp(5.,14.);
+    let classic_width=(settings.integer("MaxMainMenuWidth",60).clamp(20,180) as f32*char_width+40.).min(char_width*32.+40.);
     let width=match settings.style(){
         MenuStyle::Classic1=>classic_width,
-        MenuStyle::Classic2=>classic_width+244,
-        MenuStyle::Win7=>(settings.integer("ProgramsWidth",40).max(settings.integer("JumplistWidth",40)).clamp(20,160) as f32*char_width+388.).round() as i32,
+        MenuStyle::Classic2=>classic_width+secondary_width(settings,font),
+        MenuStyle::Win7=>settings.integer("ProgramsWidth",40).clamp(20,160) as f32*char_width+secondary_width(settings,font)+24.,
     };
-    let height=if settings.style()==MenuStyle::Win7{(settings.integer("MinMainHeight",20).clamp(8,80) as f32*(font+9.)+160.).round() as i32}else{640};
-    (width.clamp(360,1600),height.clamp(320,1800))
+    let height=if settings.style()==MenuStyle::Win7{settings.integer("MinMainHeight",20).clamp(8,80) as f32*(font+10.).max(22.)+75.}else{(font+12.)*19.+24.};
+    (width.round().clamp(200.,1600.)as i32,height.round().clamp(260.,1800.)as i32)
 }
 pub fn submenu_width(settings:&RuntimeSettings,font:f32)->f32{
     (settings.integer("MaxMenuWidth",60).clamp(12,160) as f32*(font*0.55).clamp(5.,20.)+44.).clamp(180.,1000.)
@@ -61,10 +67,28 @@ mod tests{
         assert_eq!(mnemonic(&s,true),Mnemonic::OpenJumps);
         assert_eq!(mnemonic(&s,false),Mnemonic::Run);
     }
+    #[test]fn three_source_layouts_keep_distinct_compact_geometry(){
+        let mut s=RuntimeSettings::default();
+        let mut sizes=Vec::new();
+        for style in 0..=2{
+            s.set("MenuStyle",SettingValue::Int(style)).unwrap();
+            let layout=s.menu();
+            let search=layout.items.iter().filter(|i|i.is_command("search_box")).count();
+            let programs=layout.items.iter().filter(|i|i.is_command("programs")).count();
+            assert_eq!((search,programs),(1,1));
+            assert!(layout.items.iter().any(|i|i.is_command("shutdown_box")));
+            let split=layout.items.iter().position(|i|i.kind==super::super::custom_menu::ItemKind::ColumnBreak).unwrap();
+            let search=layout.items.iter().position(|i|i.is_command("search_box")).unwrap();
+            if style!=0{assert!(search<split);}
+            sizes.push(root_size(&s,12.));
+        }
+        assert!(sizes[0].0<sizes[1].0&&sizes[0].0<sizes[2].0);
+        assert!(sizes[2].0<600&&sizes[2].1<650);
+    }
     #[test]fn geometry_is_bounded_at_extreme_values(){
         let s=RuntimeSettings::default();
         let (w,h)=root_size(&s,14.);
-        assert!((360..=1600).contains(&w)&&(320..=1800).contains(&h));
+        assert!((200..=1600).contains(&w)&&(260..=1800).contains(&h));
         assert!((180. ..=1000.).contains(&submenu_width(&s,14.)));
     }
 }

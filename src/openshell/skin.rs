@@ -13,9 +13,10 @@ pub struct Theme{
     pub selection:u32,pub selection_text:u32,pub secondary_selection:u32,pub secondary_selection_text:u32,
     pub submenu_selection:u32,pub submenu_selection_text:u32,
     pub touch:bool,
+    pub large_icons:bool,pub secondary_no_icons:bool,pub row_padding:[i32;4],pub secondary_row_padding:[i32;4],pub user_image_size:i32,
 }
 impl Default for Theme{
-    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,secondary_padding:[8;4],submenu_padding:[8;4],secondary_font:None,secondary_font_size:None,submenu_font:None,submenu_font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5,selection:0x47636a,selection_text:0xf2fbfa,secondary_selection:0x47636a,secondary_selection_text:0xf2fbfa,submenu_selection:0x527a85,submenu_selection_text:0xf2fbfa,touch:false}}
+    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,secondary_padding:[8;4],submenu_padding:[8;4],secondary_font:None,secondary_font_size:None,submenu_font:None,submenu_font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5,selection:0x47636a,selection_text:0xf2fbfa,secondary_selection:0x47636a,secondary_selection_text:0xf2fbfa,submenu_selection:0x527a85,submenu_selection_text:0xf2fbfa,touch:false,large_icons:true,secondary_no_icons:false,row_padding:[4;4],secondary_row_padding:[4;4],user_image_size:0}}
 }
 /// Source SkinManager color fallback chain: system/immersive names followed
 /// by a literal RGB fallback. A lookup failure never fabricates a color.
@@ -78,6 +79,42 @@ fn option_fields(text:&str)->Vec<String>{
         if c==','&&!quoted{fields.push(clean(&text[start..i]));start=i+1;}
     }
     fields.push(clean(&text[start..]));fields
+}
+/// Check/radio controls from the same source declarations, with condition
+/// resolution and mutually-exclusive radio groups for the built-in skin UI.
+pub struct SkinControl{pub name:String,pub active:bool,pub available:bool,pub peers:Vec<String>}
+pub fn bool_controls(text:&str,options:&str,flags:&[&str])->Vec<SkinControl>{
+    let explicit=SettingsText::parse(options);let mut groups:Vec<Vec<String>>=Vec::new();let mut pending=Vec::new();
+    for line in text.lines(){
+        let Some((name,fields))=line.trim().strip_prefix("OPTION ").and_then(|s|s.split_once('='))else{continue;};
+        let name=name.trim();let values=option_fields(fields);
+        if name=="RADIOGROUP"{if let Some(m)=values.get(2){groups.push(tokens(m," \t|"));}continue;}
+        let active=explicit.find_direct(name).map_or_else(||values.get(1).is_some_and(|v|v=="1"),|v|v=="1");
+        let peers=groups.iter().find(|g|g.iter().any(|v|v==name)).cloned().unwrap_or_default();
+        let condition=values.get(2).cloned().unwrap_or_default();
+        pending.push((name.to_owned(),active,condition,peers));
+    }
+    // Explicit values select source radios by group; when old config does
+    // not contain a unique selection, the source default wins.
+    for group in &groups{
+        if pending.iter().filter(|(name,active,_,_)|*active&&group.contains(name)).count()!=1{
+            let selected=pending.iter().find(|(name,_,_,_)|group.contains(name)&&text.lines().any(|l|l.trim().strip_prefix(format!("OPTION {name}=").as_str()).is_some_and(|fields|option_fields(fields).get(1).is_some_and(|v|v=="1")))).map(|p|p.0.clone()).or_else(||group.first().cloned());
+            for (name,active,_,_) in &mut pending{if group.contains(name){*active=selected.as_deref()==Some(name.as_str());}}
+        }
+    }
+    let mut enabled=flags.iter().map(|v|v.to_string()).collect::<Vec<_>>();
+    pending.into_iter().map(|(name,active,condition,peers)|{
+        let refs=enabled.iter().map(String::as_str).collect::<Vec<_>>();
+        let available=!peers.is_empty()||condition.is_empty()||eval_condition(&condition,&refs)==Ok(true);
+        if active&&available{enabled.push(name.clone());}
+        SkinControl{name,active:active&&available,available,peers}
+    }).collect()
+}
+pub fn change_bool_option(current:&str,name:&str,peers:&[String],active:bool)->String{
+    let mut result=current.lines().filter(|line|line.split_once('=').is_none_or(|(key,_)|key.trim()!=name&&!peers.iter().any(|p|p==key.trim()))).map(str::to_owned).collect::<Vec<_>>();
+    if peers.is_empty(){result.push(format!("{name}={}",u8::from(active)));}
+    else{for p in peers{result.push(format!("{p}={}",u8::from(p==name)));}}
+    result.join("\n")
 }
 /// Source SkinManager::ComputeOptionStates: resolve radio groups first, then
 /// conditional options in declaration order, then substitute active value macros.
@@ -173,9 +210,14 @@ pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Op
     let font=|name:&str|{
         let parts=settings.find(name).map(|v|tokens(v,", \t")).unwrap_or_default();
         let family=parts.first().filter(|s|!s.is_empty()&&!s.eq_ignore_ascii_case("none")).cloned();
-        let size=parts.iter().skip(1).find_map(|s|s.parse::<f32>().ok()).filter(|n|*n>0.).map(|n|(n*96./72.).clamp(10.,28.));
+        let size=parts.iter().skip(1).find_map(|s|s.parse::<f32>().ok()).filter(|n|*n!=0.).map(|n|(n.abs()*96./72.).clamp(10.,28.));
         (family,size)
     };
+    result.large_icons=settings.find("Main_large_icons").is_none_or(|v|v!="0");
+    result.secondary_no_icons=settings.find("Main_no_icons2")==Some("1");
+    result.row_padding=padding("Main_icon_padding",result.row_padding);
+    result.secondary_row_padding=padding("Main2_text_padding",result.secondary_row_padding);
+    result.user_image_size=settings.find("User_image_size").and_then(|v|v.parse::<i32>().ok()).unwrap_or(0).clamp(0,96);
     result.padding=padding("Main_padding",result.padding);
     result.secondary_padding=padding("Main2_padding",result.secondary_padding);
     result.submenu_padding=padding("Submenu_padding",result.submenu_padding);
@@ -186,6 +228,19 @@ pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Op
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn skin_checkbox_and_radio_follow_source_options(){
+        let text=include_str!("../../reference/open-shell/skins/Immersive7.json");
+        let data:serde_json::Value=serde_json::from_str(text).unwrap();
+        let text=data["description"].as_str().unwrap();
+        let controls=bool_controls(text,"",&["TWO_COLUMNS"]);
+        let dark=controls.iter().find(|c|c.name=="DARK").unwrap();
+        assert!(!dark.active&&dark.available);
+        let update=change_bool_option("USER_IMAGE=1",&dark.name,&dark.peers,true);
+        let controls=bool_controls(text,&update,&["TWO_COLUMNS"]);
+        assert!(controls.iter().find(|c|c.name=="DARK").unwrap().active);
+        assert!(!controls.iter().find(|c|c.name=="AUTO").unwrap().active);
+        assert!(controls.iter().find(|c|c.name=="USER_IMAGE").unwrap().active);
+    }
     #[test]fn individual_menu_regions_have_their_own_padding_and_fonts(){
         let t=theme("Main_font=Segoe UI,12
 Main2_font=Tahoma,10

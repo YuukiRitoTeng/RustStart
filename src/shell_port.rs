@@ -471,6 +471,31 @@ pub fn drop_files(paths:&[PathBuf],destination:&Path,effect:DropEffect)->Result<
     result(unsafe{operation.PerformOperations()})?;
     if result(unsafe{operation.GetAnyOperationsAborted()})?.as_bool(){Err("文件操作已取消或未全部完成".into())}else{Ok(())}
 }
+/// DragDrop.cpp obtains the source Shell IDataObject and delegates the
+/// actual drag loop to the native Shell. The calling thread owns the STA.
+fn native_drag_data(target:&str)->Result<windows::Win32::System::Com::IDataObject,String>{
+    let item=parse(target)?;
+    result(unsafe{item.BindToHandler(None,&BHID_DataObject)})
+}
+pub fn native_drag_out(target:&str)->Result<(),String>{
+    use std::ffi::c_void;
+    use windows::core::HRESULT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState,VK_LBUTTON};
+    #[link(name="ole32")]
+    unsafe extern "system"{fn OleInitialize(reserved:*mut c_void)->HRESULT;fn OleUninitialize();}
+    #[link(name="shell32")]
+    unsafe extern "system"{fn SHDoDragDrop(hwnd:*mut c_void,data:*mut c_void,source:*mut c_void,effects:u32,effect:*mut u32)->HRESULT;}
+    struct Ole;impl Drop for Ole{fn drop(&mut self){unsafe{OleUninitialize()};}}
+    result(unsafe{OleInitialize(std::ptr::null_mut())}.ok())?;
+    let _ole=Ole;
+    let data=native_drag_data(target)?;
+    if unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}>=0{return Ok(());}
+    let mut effect=0u32;
+    // Only copy/link when dragging out of the Start menu, so an ordinary
+    // drag cannot silently remove a user's original shortcut.
+    result(unsafe{SHDoDragDrop(std::ptr::null_mut(),data.as_raw(),std::ptr::null_mut(),1|4,&mut effect)}.ok())
+}
+
 /// MenuCommands::CMD_NEWFOLDER/CMD_NEWSHORTCUT: create a sibling item
 /// in the current real Shell directory without overwriting another entry.
 pub fn create_menu_item(directory:&Path,name:&str,target:Option<&str>)->Result<(),String>{
@@ -909,6 +934,10 @@ mod tests {
         assert_eq!(fs::read(dest.join("示例.txt")).unwrap(),b"copy test");
         drop_files(&[source.clone()],&dest,DropEffect::Link).unwrap();
         assert!(source.is_file()&&dest.join("示例.lnk").is_file());
+        {
+            let _apartment=Apartment::new().unwrap();
+            assert!(native_drag_data(&source.to_string_lossy()).is_ok());
+        }
         edit_file(&dest.join("示例.txt").to_string_lossy(),FileEdit::Rename("重命名.txt".into())).unwrap();
         assert!(dest.join("重命名.txt").is_file());
         assert!(!dest.join("示例.txt").exists());

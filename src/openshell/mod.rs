@@ -24,3 +24,4 @@ pub mod search_groups;
 pub mod skin_bitmap;
 pub mod diagnostics;
 pub mod translations;
+pub mod update;

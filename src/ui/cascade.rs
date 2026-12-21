@@ -70,11 +70,12 @@ impl Registration{
     fn new(registry:Option<Registry>,window:&Window)->Option<Self>{
         let registry=registry?;let hwnd=hwnd(window)?.0 as usize;
         registry.lock().ok()?.push(hwnd);
+        hooks::popup_event(HWND(hwnd as *mut _),true);
         Some(Self{registry,hwnd})
     }
 }
 impl Drop for Registration{
-    fn drop(&mut self){if let Ok(mut windows)=self.registry.lock(){windows.retain(|h|*h!=self.hwnd);}}
+    fn drop(&mut self){hooks::popup_event(HWND(self.hwnd as *mut _),false);if let Ok(mut windows)=self.registry.lock(){windows.retain(|h|*h!=self.hwnd);}}
 }
 
 struct Popup {
@@ -233,6 +234,7 @@ impl Render for Popup{
         let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll().flex().gap_2();
         let mut column=div().flex().flex_col().flex_1().min_w(px(220.)).gap_1();
         if self.loading{column=column.child(div().p_3().child("正在加载…"));}
+        let selection=self.theme.submenu_selection;let selection_text=self.theme.submenu_selection_text;
         for (index,action) in self.rows.iter().enumerate(){
             if let RowAction::Command(item)=action{
                 if item.kind==ItemKind::ColumnBreak{rows=rows.child(column);column=div().flex().flex_col().flex_1().min_w(px(220.)).gap_1();continue;}
@@ -243,8 +245,8 @@ impl Render for Popup{
             let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&self.settings.item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
             let action=action.clone();let over=expandable(&action,&self.settings);
             let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
-            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::Button).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(30.)).px_2().py_1().rounded_md().cursor_pointer()
-                .when(self.selected==Some(index),|d|d.bg(rgba(0x527a85aa))).hover(|d|d.bg(rgba(0x527a85aa)))
+            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::Button).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()
+                .when(self.selected==Some(index),|d|d.bg(rgb(selection)).text_color(rgb(selection_text))).hover(move|d|d.bg(rgb(selection)).text_color(rgb(selection_text)))
                 .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_row(index,*hover,window,cx)))
                 .on_click(cx.listener({let action=action.clone();move|this,_,window,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.selected=Some(index);this.emit(Event::Activate(action.clone()),window,cx);}}));
             if let RowAction::Node(n,pinned)=&action{

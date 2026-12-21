@@ -20,6 +20,8 @@ mod catalog_watch;
 mod skin_port;
 #[cfg(windows)]
 mod menu_sound;
+#[cfg(windows)]
+mod update_port;
 
 #[cfg(windows)]
 fn main() {

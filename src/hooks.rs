@@ -119,6 +119,7 @@ impl HookSession {
         if let Ok(popups)=self.shared.popups.lock(){
             for handle in popups.iter(){unsafe{let _=ShowWindow(HWND(*handle as *mut _),SW_HIDE);}}
         }
+        if unsafe{IsWindowVisible(self.hwnd())}.as_bool(){popup_event(self.hwnd(),false);}
         unsafe { let _ = ShowWindow(self.hwnd(), SW_HIDE); }
     }
 }
@@ -462,10 +463,18 @@ fn uia_worker(shared: Arc<Shared>, tx: Sender<HookEvent>) {
     unsafe { CoUninitialize(); }
 }
 
+/// Source menu popup accessibility notification, always scoped to an owned
+/// RustStart window. Never notify the taskbar's HWND.
+pub fn popup_event(hwnd:HWND,open:bool){
+    if unsafe{IsWindow(Some(hwnd))}.as_bool(){
+        // EVENT_SYSTEM_MENUPOPUPSTART / MENUPOPUPEND, OBJID_CLIENT, CHILDID_SELF.
+        unsafe{NotifyWinEvent(if open{0x0006}else{0x0007},hwnd,-4,0);}
+    }
+}
 /// Operates only on the RustStart HWND, never on any taskbar window.
 pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return false; }
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() { unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() { popup_event(hwnd,false);unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
     let monitor = match anchor { Some((x,y)) => unsafe { MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONEAREST) }, None => unsafe { MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTONEAREST) } };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if unsafe { GetMonitorInfoW(monitor,&mut info) }.as_bool() {
@@ -476,6 +485,7 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
         }
     }
     unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
+    popup_event(hwnd,true);
     true
 }
 

@@ -32,16 +32,16 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 | StartMenuDLL/ItemManager.cpp/.h, MetroLinkManager.cpp | Shell PIDL、图标缓存、应用模型 ID、打包应用、目录刷新、文件变更、新安装、后台加载 | 真实 Shell 枚举、应用模型 ID、图标缓存、后台目录加载；原生目录变更通知与去抖、快捷方式与目标时间/安装时间/UserAssist 新安装识别；打包应用日期受 Shell 属性可用性限制，新应用气泡和完整身份匹配待完成 |
 | StartMenuDLL/SearchManager.cpp/.h | 应用、设置、命令、文件索引、结果排序、取消、后台缓存 | 程序匹配、按程序/现代设置/控制面板/文件分类、经典样式类别结果数与展开、Win7 按视图空间分配结果数、自定义提示、PATH 中的程序、控制面板枚举、现代设置 XML 清单和本地化、Windows Search 结构化条件/搜索文件夹和取消机制已接入（当前用户范围）；Win7 的分类预算为 GPUI 视图近似，按真实 Windows 库目录（IShellLibrary）对返回结果分组已接入；搜索连接器、各库独立查询、内联结果及原始全索引 SQL、真实现代设置页面激活及名称/关键词准确性需验收 |
 | StartMenuDLL/JumpLists.cpp/.h | 最近、常用、固定、任务、自定义分组，执行/移除/固定 | 移植原项目 Automatic/DestinationList 私有 IID/ABI、固定/最近/常用、自定义、任务、去重、移除、固定及 Shell 原始执行；不支持私有接口时回退公共接口。必须在 Windows 11 逐项实测，不宣称已兼容 |
-| StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序、接收资源管理器文件/文件夹路径并创建 Shell Link；文件夹内明确选中的复制/移动通过 IFileOperation，创建快捷方式通过 Shell Link；级联文件夹内接收路径已接入；完整 OLE PIDL、向外拖放、拖动时悬停展开及跨窗拖放待移植 |
+| StartMenuDLL/DragDrop.cpp/.h | OLE/Shell 拖放、复制/移动/链接、插入顺序、子菜单展开 | GPUI 内部固定和排序、接收资源管理器文件/文件夹路径并创建 Shell Link；文件夹内明确选中的复制/移动通过 IFileOperation，创建快捷方式通过 Shell Link；级联文件夹内接收路径已接入；独立 STA 中真实 Shell IDataObject 向外复制/链接拖放已接入（右键后按住拖放入口）；完整 OLE PIDL 接收、直接拖动项目到外窗、拖动时悬停展开及跨窗手势仍待移植 |
 | StartMenuDLL/MenuCommands.cpp | 完整上下文菜单、启动/管理员、打开位置、属性、删除、重命名、卸载、电源/系统命令 | 真实快捷方式固定/取消固定、启动、管理员、位置、属性、F2 重命名、Delete/回收站确认、常见电源命令、原生关机对话框、远程会话 Windows 安全入口、Win7 可配置主电源按钮与子菜单筛选；保留显式电源确认；原生 IContextMenu/2/3 系统扩展菜单从 GPUI 右键入口委托给 Shell（独立 STA、只使用自己的窗口）；新增显示器关闭、会话切换、无更新关机标志及权限恢复；右键同级创建文件夹/快捷方式与同名保护已接入；仍需真实菜单操作、更新状态联动、混合关机及特殊命令验证。会话切换不写 HKLM UserSwitch，保留系统策略 |
-| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体作用域、布尔/单选组/数字/文本/颜色/自定义 PNG 和 BMP 图片选项、颜色、字体和边距；主菜单、搜索、跳转列表、级联子菜单的位图背景（24/32 位 DIB、PNG）、颜色遮罩、3/6 段缩放和缓存，以及菜单打开、子菜单、命令及拖放声音（系统别名或 WAV）已接入；源系统色/Immersive 调色板及回退链、DPI/触摸/搜索条件标志已接入（跨屏 DPI 变化重新解析）；图章/纹理/状态精灵、重新打开菜单时刷新主题；实时主题变化、原生区域、完整 DPI 缩放/动画与精确尺寸仍待移植（开始按钮 hover 声音不做） |
-| StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc、菜单方向/Home/End、Shift+F10，GPUI 焦点、Button 无障碍角色及名称；屏幕阅读器真实交互、触摸待验证/移植 |
+| StartMenuDLL/MenuPaint.cpp, SkinManager.cpp | 样式、主题、字体、DPI、背景、皮肤配置、动画、声音及布局 | GPUI 无标题栏独立模糊窗口、可开关玻璃和透明度、工作区定位，支持用户皮肤 .skin/.skin7 数据资源、文本、变体作用域、布尔/单选组/数字/文本/颜色/自定义 PNG 和 BMP 图片选项、颜色、字体和边距；主菜单、搜索、跳转列表、级联子菜单的位图背景（24/32 位 DIB、PNG）、颜色遮罩、3/6 段缩放和缓存，以及菜单打开、子菜单、命令及拖放声音（系统别名或 WAV）已接入；源系统色/Immersive 调色板及回退链、DPI/触摸/搜索条件标志已接入（跨屏 DPI 变化重新解析）；图章/纹理/状态精灵、重新打开菜单时刷新主题；根菜单和级联菜单的选中纯色及文字颜色已接入；实时主题变化、原生区域、完整 DPI 缩放/动画与精确尺寸仍待移植（开始按钮 hover 声音不做） |
+| StartMenuDLL/Accessibility.cpp, TouchHelper.cpp | 键盘、屏幕阅读器、焦点、触摸与指针 | 搜索上下选择、Enter/Esc、菜单方向/Home/End、Shift+F10，GPUI 焦点、Button 无障碍角色及名称、自有窗口的菜单弹出事件通知及触控设备扩大点击区域已接入；完整屏幕阅读器交互、触摸手势及真实桌面验证待完成 |
 | StartMenu/StartMenu.cpp, StartMenuDLL/StartMenuDLL.cpp | 启动/退出/重启、单实例、外壳重启恢复、设置触发、开始入口及回退、热键、触发策略、多屏 | 继承可回退的独立钩子，增加各入口原生/替代配置、显式原生菜单回退和工作区几何；原项目 Win/Shift+Win 独立手势、左键/Shift+左键、中键、悬停与自定义命令模式已接入（默认只接管 Win 单键、开始按钮左键；不拦截其他组合键）；Both 旧式双菜单模式保留值并原生放行，源 CSMHotkey/WSMHotkey 编码、独立线程 RegisterHotKey、自定义热键设置与冲突失败放行已接入（默认未绑定，不注册 Win 组合键及保留系统键；原生菜单热键在松开修饰键后唤起）；完整桌面/生命周期验证待完成 |
 | StartMenuDLL/StartButton.cpp | 原生开始按钮输入集成与自定义按钮 | 原生按钮左键通过低级鼠标钩子和只读 UI Automation 识别，新增多任务栏精确 StartButton 预取与中心点核验，存在不确定时保留系统原生行为；真实多屏、触控和其他快捷键回归待完成；外观替换、任务栏更改不做 |
 | StartMenuHelper/StartMenuExt.cpp | 资源管理器 Pin to Start 菜单扩展、Shell Link 创建/删除 | 当前用户独立 Shell verb、CLI 路径固定；不改 Explorer 进程或 Arke 默认行为，视图中根据位置切换取消固定、完整 Shell PIDL 扩展仍待实现 |
 | StartMenuHelper/ModernSettings*.cpp | 现代设置枚举、命令及 Shell 集成 | 读取 Windows 实际 XML、新旧 SettingIdentity 结构、MUI 资源、名称/关键词去重、按 host 选择系统激活途径；旧版系统程序路径限制，真实系统页面交互待验收 |
 | StartMenuDLL/LogManager.cpp, Lib/Translations.cpp, ResourceHelper.cpp, LanguageSettingsHelper.cpp | 诊断、资源、翻译、多语言、帮助 | 可选诊断日志：沿用源类别遮罩和相对时间、记录菜单生命周期/目录计数/执行结果/索引结果，双文件限长，默认关闭，不记录用户查询和路径；自定义菜单标签的语言优先级与覆盖 INI 文件已接入；其余日志分类、全界面翻译、RTL、资源/帮助待完成 |
-| StartMenu/Legacy.cpp、安装/更新、兼容数据与策略 | 生命周期、兼容迁移、自启、卸载清理、升级及版本校验 | 当前用户自启注册/注销、CLI 启动配置、单实例消息窗口打开/切换/设置/重载/退出；每用户安装/升级时校验 SHA-256、保留上一版本 EXE、卸载时只清理自身注册和文件；CI 增加安装升级卸载冒烟测试；自动更新和其余兼容迁移待完成；老 OS 专属行为按 Windows 11 能力审核 |
+| StartMenu/Legacy.cpp、安装/更新、兼容数据与策略 | 生命周期、兼容迁移、自启、卸载清理、升级及版本校验 | 当前用户自启注册/注销、CLI 启动配置、单实例消息窗口打开/切换/设置/重载/退出；每用户安装/升级时校验 SHA-256、保留上一版本 EXE、卸载时只清理自身注册和文件；CI 增加安装升级卸载冒烟测试；独立正式 Release 的 HTTPS 版本检查及打开更新页面已接入（不自动下载或执行）；自动下载安装和其余兼容迁移待完成；老 OS 专属行为按 Windows 11 能力审核 |
 
 完整源文件路径及 blob hash 保存在 reference/open-shell/source-files.tsv。
 原始的 settings.json 保留其类型、组、默认值表达式和条件表达式；
@@ -86,6 +86,9 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 
 
 ## 本轮补全的辅助入口
+
+- 设置页支持手动检查 RustStart 正式版本；启用源 Update 设置时也在启动后后台检查。
+  排除预览版本和其他项目，更新页面必须属于本仓库；不自动下载及执行新版本。
 
 - `%LOCALAPPDATA%/RustStart/translations.ini` 支持源格式的语言区段（如 `[zh-CN]`、`[default]`、`[en-US]`），
   `translation-overrides.ini` 为同目录的平面覆盖文件。当前接入带 `$` 的自定义菜单标签，

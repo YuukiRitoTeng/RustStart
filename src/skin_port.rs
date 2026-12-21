@@ -87,10 +87,13 @@ pub fn keys(style:MenuStyle)->(&'static str,&'static str,&'static str){
     match style{MenuStyle::Classic1=>("SkinC1","SkinVariationC1","SkinOptionsC1"),MenuStyle::Classic2=>("SkinC2","SkinVariationC2","SkinOptionsC2"),MenuStyle::Win7=>("SkinW7","SkinVariationW7","SkinOptionsW7")}
 }
 pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
+    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_DIGITIZER};
+    let system_touch=settings.boolean("EnableTouch",true)&&(unsafe{GetSystemMetrics(SM_DIGITIZER)}&1!=0);
+    let default_theme=||Theme{touch:system_touch,..Default::default()};
     let (name,variation,options)=keys(settings.style());
     let name=settings.text(name).unwrap_or_default();
     let name=name.trim();
-    if name.is_empty(){return Ok(Theme::default());}
+    if name.is_empty(){return Ok(default_theme());}
     let dir=ruststart::config_dir().map_err(|e|e.to_string())?.join("Skins");
     let variation=settings.text(variation).unwrap_or_default();
     let options=settings.text(options).unwrap_or_default();
@@ -101,7 +104,7 @@ pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
     };
     // The native Open-Shell built-in binary skins are not bundled. The
     // independent GPUI theme remains usable if users have not installed one.
-    if !path.exists()&&name=="Windows Aero"{return Ok(Theme::default());}
+    if !path.exists()&&name=="Windows Aero"{return Ok(default_theme());}
     let mut body;
     let resource;
     if path.extension().is_some_and(|s|s.eq_ignore_ascii_case("txt")){
@@ -121,16 +124,15 @@ pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
             let extra=loaded.text(id)?;body.push_str("\n[TRUE]\n");body.push_str(&extra);
         }
     }
-    use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_DIGITIZER};
     let dpi=settings.integer("OverrideDPI",0);
     let dpi=if dpi>0{dpi.clamp(96,480)as u32}else{window_dpi};
-    let touch=SettingsText::parse(&body).find("ForceTouch")==Some("1")||
-        settings.boolean("EnableTouch",true)&&(unsafe{GetSystemMetrics(SM_DIGITIZER)}&1!=0);
-    let flags=skin::environment_flags(dpi,touch,settings.integer("SearchBox",1)!=0,settings.style()==MenuStyle::Classic2);
+    let touch=SettingsText::parse(&body).find("ForceTouch")==Some("1")||system_touch;
+    let flags=skin::environment_flags(dpi,touch,settings.integer("SearchBox",1)!=0,settings.style()!=MenuStyle::Classic1);
     let evaluated=skin::evaluate(&body,&options,&flags);
     let palette=(body.contains('$')||options.contains('$')).then(Palette::current).flatten();
     let lookup=|name:&str|system_color(name).or_else(||palette.as_ref()?.lookup(name));
     let mut theme=skin::theme_from_settings_with(&evaluated.settings,&lookup);
+    theme.touch=touch;
     let values=evaluated.settings;
     let load_bitmap=|value:&str|{
         if let Some(index)=value.strip_prefix('@'){

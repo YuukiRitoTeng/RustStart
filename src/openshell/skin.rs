@@ -7,9 +7,12 @@ pub struct Theme{
     pub padding:[i32;4],pub font:Option<String>,pub font_size:Option<f32>,
     pub main_bitmap:Option<Background>,pub search_bitmap:Option<Background>,pub jump_bitmap:Option<Background>,pub submenu_bitmap:Option<Background>,
     pub submenu:u32,pub submenu_text:u32,
+    pub selection:u32,pub selection_text:u32,pub secondary_selection:u32,pub secondary_selection_text:u32,
+    pub submenu_selection:u32,pub submenu_selection_text:u32,
+    pub touch:bool,
 }
 impl Default for Theme{
-    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5}}
+    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5,selection:0x47636a,selection_text:0xf2fbfa,secondary_selection:0x47636a,secondary_selection_text:0xf2fbfa,submenu_selection:0x527a85,submenu_selection_text:0xf2fbfa,touch:false}}
 }
 /// Source SkinManager color fallback chain: system/immersive names followed
 /// by a literal RGB fallback. A lookup failure never fabricates a color.
@@ -29,6 +32,15 @@ pub fn resolve_color(value:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>
 fn color(text:&SettingsText,name:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>{
     let first=tokens(text.find(name)?,", \t").into_iter().next()?;
     resolve_color(&first,lookup).map(|rgb|rgb&0xffffff)
+}
+fn selection_color(text:&SettingsText,name:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>{
+    let value=tokens(text.find(name)?,", \t").into_iter().next()?;
+    if !value.starts_with(['#','$']){return None;}
+    resolve_color(&value,lookup).map(|rgb|rgb&0xffffff)
+}
+fn selected_text(text:&SettingsText,name:&str,lookup:&impl Fn(&str)->Option<u32>)->Option<u32>{
+    let values=tokens(text.find(name)?,", \t");
+    resolve_color(values.get(1)?,lookup).map(|rgb|rgb&0xffffff)
 }
 pub fn environment_flags(dpi:u32,touch:bool,search:bool,two_columns:bool)->Vec<&'static str>{
     let mut values=Vec::new();
@@ -142,6 +154,12 @@ pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Op
     result.secondary_text=color(settings,"Main2_text_color",lookup).or_else(||color(settings,"Main_text_color2",lookup)).unwrap_or(result.text);
     result.submenu=color(settings,"Submenu_background",lookup).unwrap_or(result.main);
     result.submenu_text=color(settings,"Submenu_text_color",lookup).unwrap_or(result.text);
+    result.selection=selection_color(settings,"Main_selection",lookup).unwrap_or(result.selection);
+    result.selection_text=selected_text(settings,"Main_text_color",lookup).unwrap_or(result.selection_text);
+    result.secondary_selection=selection_color(settings,"Main2_selection",lookup).unwrap_or(result.selection);
+    result.secondary_selection_text=selected_text(settings,"Main2_text_color",lookup).unwrap_or(result.selection_text);
+    result.submenu_selection=selection_color(settings,"Submenu_selection",lookup).unwrap_or(result.submenu_selection);
+    result.submenu_selection_text=selected_text(settings,"Submenu_text_color",lookup).unwrap_or(result.selection_text);
     if let Some(padding)=settings.find("Main_padding"){
         let p=tokens(padding,", \t");
         if p.len()>=4{for (i,v) in p[..4].iter().enumerate(){if let Ok(value)=v.parse::<i32>(){result.padding[i]=value.clamp(0,64);}}}
@@ -178,5 +196,18 @@ pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Op
         assert_eq!(variation_id(source,"dark mode"),Some(2));
         let theme=theme(source,"DARK=1",true);
         assert_eq!(theme.main,0x182934);assert_eq!(theme.text,0x111111);assert_eq!(theme.padding,[1,2,3,4]);assert_eq!(theme.secondary_text,0xabcdef);
+    }
+}
+
+#[cfg(test)]
+mod selection_tests{
+    use super::*;
+    #[test]fn source_item_colors_preserve_bitmap_ids_and_fallbacks(){
+        let text=SettingsText::parse("Main_selection=#223344\nMain_text_color=#ffffff,#778899\nMain2_selection=42\nSubmenu_selection=$SystemHighlight|#123456");
+        let theme=theme_from_settings_with(&text,&|_|None);
+        assert_eq!(theme.selection,0x223344);
+        assert_eq!(theme.selection_text,0x778899);
+        assert_eq!(theme.secondary_selection,0x223344);
+        assert_eq!(theme.submenu_selection,0x123456);
     }
 }

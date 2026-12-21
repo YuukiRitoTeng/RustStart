@@ -84,6 +84,9 @@ struct Menu {
     search_hint:String,
     error:Option<String>,
     backup_notice:Option<String>,
+    update_status:Option<String>,
+    update_available:Option<ruststart::openshell::update::Available>,
+    update_checking:bool,
     hook:Option<HookSession>,
     initial_action:Option<InstanceAction>,
     _watch:Option<crate::catalog_watch::Watch>,
@@ -147,8 +150,9 @@ impl Menu{
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
+        if this.settings.boolean("Update",true){this.check_updates(false,cx);}
         if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
     }
@@ -240,6 +244,24 @@ impl Menu{
     fn update_theme(&mut self){
         if let Err(e)=self.settings.refresh_translations(){self.error=Some(format!("翻译读取失败：{e}"));}
         match crate::skin_port::load(&self.settings,self.skin_dpi){Ok(theme)=>self.theme=theme,Err(e)=>{self.theme=Default::default();self.error=Some(format!("皮肤读取失败：{e}"));}}
+    }
+    fn check_updates(&mut self,manual:bool,cx:&mut Context<Self>){
+        if self.update_checking{return;}
+        self.update_checking=true;
+        if manual{self.update_status=Some("正在检查版本…".into());}
+        let task=cx.background_spawn(async move{crate::update_port::latest()});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;
+            let _=this.update(cx,|this,cx|{
+                this.update_checking=false;
+                match result{
+                    Ok(Some(update))=>{this.update_status=Some(format!("有新版本 {}",update.tag));this.update_available=Some(update);}
+                    Ok(None)=>{this.update_available=None;if manual{this.update_status=Some("当前没有更高正式版本".into());}},
+                    Err(e)=>if manual{this.update_status=Some(format!("检查更新失败：{e}"));},
+                }
+                cx.notify();
+            });
+        }).detach();cx.notify();
     }
     fn restart_watch(&mut self,cx:&mut Context<Self>){
         self._watch.take();
@@ -555,6 +577,21 @@ impl Menu{
             self.navigate(Page::Rename(node,field),cx);
         }else{self.navigate(Page::Recycle(node),cx);}
     }
+    fn native_drag_out(&mut self,target:String,cx:&mut Context<Self>){
+        self.context=None;
+        let (tx,rx)=async_channel::bounded(1);
+        match std::thread::Builder::new().name("ruststart-ole-drag".into()).spawn(move||{
+            let _=tx.send_blocking(shell_port::native_drag_out(&target));
+        }){
+            Ok(_)=>{cx.spawn(async move|this,cx|{
+                if let Ok(result)=rx.recv().await{
+                    let _=this.update(cx,|this,cx|{if let Err(e)=result{this.error=Some(e);}cx.notify();});
+                }
+            }).detach();}
+            Err(e)=>self.error=Some(e.to_string())
+        }
+        cx.notify();
+    }
     fn prepare_create_item(&mut self,node:Node,shortcut:bool,window:&mut Window,cx:&mut Context<Self>){
         let Some(directory)=std::path::Path::new(node.target()).parent().filter(|p|p.is_absolute()&&p.is_dir()).map(std::path::Path::to_path_buf)else{return;};
         let name=cx.new(|cx|InputState::new(window,cx).placeholder("名称"));
@@ -833,18 +870,19 @@ impl Menu{
         let folder=node.folder();
         let tree=id.starts_with("tree-");
         let recent_number=id.strip_prefix("recent-").and_then(|i|i.parse::<usize>().ok()).filter(|i|*i<10&&self.settings.integer("RecentProgKeys",3)==2);
+        let selection=self.theme.selection;let selection_text=self.theme.selection_text;
         let display_name=if let Some(i)=recent_number{format!("{}. {}",(i+1)%10,node.name())}else{node.name().to_owned()};
         let expanded=tree&&self.tree_expanded(node);
         let id=format!("{id}-{}",node.target());
         let (focus,anchor)=self.row_focus(&id,0,RowAction::Node(node.clone(),pinned),cx);
-        let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_lg().cursor_pointer().hover(|s|s.bg(rgba(0x47636a8c)))
+        let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
             .on_click(cx.listener(move|this,_,window,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{this.activate_root_row(RowAction::Node(n.clone(),pinned),window,cx);}));
         if !tree{row=row.on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Node(hover_node.clone(),pinned),*hover,window,cx)));}
         if grid{
             row=row.w(px(102.)).h(px(self.icon_size("LargeIconSize",34.).max(34.)+54.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
                 .child(icon(node,self.icon_size("LargeIconSize",34.))).child(div().max_w_full().text_sm().overflow_hidden().child(display_name.clone()));
         }else{
-            row=row.w_full().h(px(self.icon_size("SmallIconSize",24.).max(24.)+16.)).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.)))
+            row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.)))
                 .child(div().flex_1().overflow_hidden().text_sm().child(display_name));
             if folder{row=row.child(if expanded{"⌄"}else{"›"});}
         }
@@ -888,6 +926,7 @@ impl Menu{
         let label=navigation::display_label(&self.settings.item_label(item));let item=item.clone();let hover_item=item.clone();let submenu=!item.has_flag("NOEXPAND")&&(!item.children.is_empty()||matches!(commands::resolve(&item),MenuAction::Folder(_)));
         let id=format!("{id}-{}",item.name);
         let (focus,anchor)=self.row_focus(&id,column,RowAction::Command(item.clone()),cx);
+        let (selection,selection_text)=if column==0{(self.theme.selection,self.theme.selection_text)}else{(self.theme.secondary_selection,self.theme.secondary_selection_text)};
         if item.is_command("shutdown_box")&&item.has_flag("SPLIT")&&submenu{
             if let Some(power)=self.primary_power(){
                 let arrow=item.clone();let primary_id=format!("{id}-primary");let arrow_id=format!("{id}-arrow");
@@ -897,8 +936,8 @@ impl Menu{
                     .into_any_element();
             }
         }
-        div().id(SharedString::from(id)).role(Role::Button).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).w_full().rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
-            .hover(|s|s.bg(rgba(0x47636a8c))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
+        div().id(SharedString::from(id)).role(Role::Button).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
+            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
     }
@@ -1065,7 +1104,7 @@ impl Menu{
                     this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
                 }))));
         }
-        for (key,label) in [("EnableGlass","启用玻璃模糊"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
+        for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
             let mut row=div().w_full().flex().items_center().justify_between().child(label);
@@ -1135,6 +1174,12 @@ impl Menu{
                 .child(control("language-folder","打开配置目录",false,cx.listener(|this,_,_,cx|{
                     if let Ok(dir)=ruststart::config_dir(){this.launch(&dir.to_string_lossy(),None,false,cx);}
                 }))));
+        panel=panel.child(div().text_lg().child("版本更新"))
+            .child(div().flex().items_center().gap_2().child(concat!("当前版本 ",env!("CARGO_PKG_VERSION")))
+                .child(control("check-updates","检查更新",false,cx.listener(|this,_,_,cx|this.check_updates(true,cx)))))
+            .when_some(self.update_status.clone(),|d,status|d.child(status))
+            .when_some(self.update_available.as_ref().map(|u|u.url.clone()),|d,url|
+                d.child(control("download-update","打开正式版本页面",false,cx.listener(move|this,_,_,cx|this.launch(&url,None,false,cx)))));
         let logging=self.settings.log_categories!=0;
         panel=panel.child(div().text_lg().child("诊断")).child(div().flex().items_center().gap_2()
             .child(control("diagnostic-toggle",if logging{"停止诊断记录"}else{"开启诊断记录"},logging,cx.listener(move|this,_,_,cx|{
@@ -1428,6 +1473,13 @@ impl Render for Menu {
             if self.recent().iter().any(|n|n.target().eq_ignore_ascii_case(node.target())){
                 let n=node.clone();
                 actions=actions.child(control("recent-remove","从最近使用移除",false,cx.listener(move|this,_,_,cx|this.remove_recent(&n,cx))));
+            }
+            if self.settings.boolean("EnableDragDrop",true)&&!node.item.is_apps_folder{
+                let target=node.target().to_owned();
+                actions=actions.child(div().id("context-native-drag").px_3().py_2().rounded_md().cursor_pointer()
+                    .bg(rgba(0x283c4966)).hover(|s|s.bg(rgba(0x426d7699)))
+                    .child("按住拖到其他窗口（复制/链接）")
+                    .on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.native_drag_out(target.clone(),cx))));
             }
             if shell_port::editable(node.target())&&self.settings.boolean("ShowNewFolder",true){
                 let folder=node.clone();let link=node.clone();

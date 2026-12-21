@@ -88,12 +88,35 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 ## 本轮补全的辅助入口
 
 - 设置页支持手动检查 RustStart 正式版本；启用源 Update 设置时也在启动后后台检查。
-  排除预览版本和其他项目，更新页面必须属于本仓库；不自动下载及执行新版本。
+  排除预览版本和其他项目，更新页面必须属于本仓库；此前只打开发布页，现在新增明确用户点击后的校验安装（见下方最新进展）。
 
 - `%LOCALAPPDATA%/RustStart/translations.ini` 支持源格式的语言区段（如 `[zh-CN]`、`[default]`、`[en-US]`），
   `translation-overrides.ini` 为同目录的平面覆盖文件。当前接入带 `$` 的自定义菜单标签，
-  例如 `Menu.Programs=全部程序`；其他 GPUI 固定界面文本仍是中文。
+  例如 `Menu.Programs=全部程序`；固定 GPUI 标签覆盖见下方最新进展。
 - `packaging/install.ps1` 是构建产物的安装工具，应用运行时仍全为 Rust。
   不会自行下载，不会替换 Explorer、注册任务栏组件或清理用户配置。
   CI 在一次性 Windows runner 上验证首次安装、升级、卸载，生成待验收 artifact，
   不等同于正式 Release。
+
+## 2026-12-21：源码行为补全
+
+以下为新增的实际执行入口；CI 结果以各提交的 Actions 为准，不代表用户桌面已验收。
+
+- menu_behavior.rs / trigger.rs：系统菜单延时、程序和分离项的百分比延时、助记键策略、安全的多显示器菜单几何、列布局、动画与提示超时模型。
+- hooks.rs / ui/cascade.rs：独立 GPUI 窗口淡入/滑入、原生阴影选项、级联菜单位置、菜单滚动、避免触摸滚动误展开、菜单项无障碍语义；所有 HWND 修改仍限制在本进程窗口。
+- ui.rs / shell_port.rs：文件夹单击打开、快捷方式真实目录、跳转列表访问键/箭头、末项选择、混合关机、待更新状态与 Windows 电源显示策略、右键菜单分组。
+- platform.rs / ui/icons.rs：源项目图标缓存、延迟加载及预加载开关，资源编号图标（系统目录或指定绝对路径）、现代单色图标着色；保留彩色图标。
+- skin.rs / skin_port.rs：独立程序菜单皮肤、各菜单区域的字体和边距、已有背景位图与遮罩；不打包原生 Windows 资源。
+- update.rs / update_port.rs / packaging/install.ps1：只允许本仓库稳定版本及精确资源名；HTTPS 下载、SHA-256 双重校验、升级前旧版本保留、显式安装与成功清理。GitHub Release 发布必须使用对应 Cargo 版本的稳定 tag 并通过两个 CI job。
+- translations.rs / ui_en.json：固定 GPUI 标签的 Ui.* 覆盖入口、内置部分英文标签，默认中文；已有 Menu.* 语言覆盖继续可用。
+
+### 仍须补齐和核验的差异（不可用通过编译代替）
+
+- GPUI 的 Windows 原生接收事件现只提供文件路径，仍需可兼容的 Shell IDList/PIDL 虚拟对象接收及跨级拖放悬停、精确排序和取消回归；不要为此改 Explorer 或系统任务栏。
+- 原 SkinManager 中的选择态精灵、多层 pattern/emblem、Region、账户头像遮罩和相关效果未完全转成 GPUI 绘制；GDI FontSmoothing 与 GPUI 的字体栅格化不等价。
+- TouchHelper 的完整原生手势状态、惯性边界反馈及无障碍树与导航行为和 RTL 镜像仍有差异，皮肤与所有固定提示文字的全部原语言资源未迁移。
+- Windows Update 的待重启注册表检测只是原 CheckForUpdates 的现代 Windows 适配，不等同于完整 Windows 更新 API 枚举；源程序执行后单项快照 FadeOutItem 尚未移植。
+- Windows 8/8.1 AeroGlass/Metro、旧原生开始屏幕级联及热角、原任务栏外观、原开始按钮皮肤、开始按钮右键替换均不执行。这是保留 Windows 11 原生任务栏及其他快捷键的范围边界。
+- 当前安装器只在可识别的 per-user 安装中启用自动更新。便携版本用正式 Release 页面手动升级；若仓库不公开，需要可访问的发行下载通道，不能在客户端嵌入 GitHub 私有 token。
+
+在上列核心差异完成或经明确范围确认前，不创建正式 tag/Release。CI 全绿只证明代码测试通过。

@@ -87,10 +87,17 @@ pub fn keys(style:MenuStyle)->(&'static str,&'static str,&'static str){
     match style{MenuStyle::Classic1=>("SkinC1","SkinVariationC1","SkinOptionsC1"),MenuStyle::Classic2=>("SkinC2","SkinVariationC2","SkinOptionsC2"),MenuStyle::Win7=>("SkinW7","SkinVariationW7","SkinOptionsW7")}
 }
 pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
+    load_variant(settings,window_dpi,keys(settings.style()),settings.style()==MenuStyle::Win7)
+}
+pub fn programs_skin(settings:&RuntimeSettings,window_dpi:u32)->Result<Option<Theme>,String>{
+    if settings.text("SkinA").is_none_or(|s|s.trim().is_empty()){return Ok(None);}
+    load_variant(settings,window_dpi,("SkinA","SkinVariationA","SkinOptionsA"),false).map(Some)
+}
+fn load_variant(settings:&RuntimeSettings,window_dpi:u32,skin_keys:(&str,&str,&str),win7:bool)->Result<Theme,String>{
     use windows::Win32::UI::WindowsAndMessaging::{GetSystemMetrics,SM_DIGITIZER};
     let system_touch=settings.boolean("EnableTouch",true)&&(unsafe{GetSystemMetrics(SM_DIGITIZER)}&1!=0);
     let default_theme=||Theme{touch:system_touch,..Default::default()};
-    let (name,variation,options)=keys(settings.style());
+    let (name,variation,options)=skin_keys;
     let name=settings.text(name).unwrap_or_default();
     let name=name.trim();
     if name.is_empty(){return Ok(default_theme());}
@@ -100,7 +107,7 @@ pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
     let raw=PathBuf::from(name);
     let path=if raw.is_absolute(){raw}else{
         let path=dir.join(&raw);
-        if path.extension().is_some(){path}else{path.with_extension(if settings.style()==MenuStyle::Win7{"skin7"}else{"skin"})}
+        if path.extension().is_some(){path}else{path.with_extension(if win7{"skin7"}else{"skin"})}
     };
     // The native Open-Shell built-in binary skins are not bundled. The
     // independent GPUI theme remains usable if users have not installed one.
@@ -127,7 +134,7 @@ pub fn load(settings:&RuntimeSettings,window_dpi:u32)->Result<Theme,String>{
     let dpi=settings.integer("OverrideDPI",0);
     let dpi=if dpi>0{dpi.clamp(96,480)as u32}else{window_dpi};
     let touch=SettingsText::parse(&body).find("ForceTouch")==Some("1")||system_touch;
-    let flags=skin::environment_flags(dpi,touch,settings.integer("SearchBox",1)!=0,settings.style()!=MenuStyle::Classic1);
+    let flags=skin::environment_flags(dpi,touch,settings.integer("SearchBox",1)!=0,skin_keys.0!="SkinA"&&settings.style()!=MenuStyle::Classic1);
     let evaluated=skin::evaluate(&body,&options,&flags);
     let palette=(body.contains('$')||options.contains('$')).then(Palette::current).flatten();
     let lookup=|name:&str|system_color(name).or_else(||palette.as_ref()?.lookup(name));

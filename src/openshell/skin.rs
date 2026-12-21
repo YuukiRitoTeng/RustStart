@@ -5,6 +5,9 @@ use super::{settings_text::{SettingsText,tokens,eval_condition},skin_bitmap::Bac
 pub struct Theme{
     pub main:u32,pub text:u32,pub secondary:u32,pub secondary_text:u32,
     pub padding:[i32;4],pub font:Option<String>,pub font_size:Option<f32>,
+    pub secondary_padding:[i32;4],pub submenu_padding:[i32;4],
+    pub secondary_font:Option<String>,pub secondary_font_size:Option<f32>,
+    pub submenu_font:Option<String>,pub submenu_font_size:Option<f32>,
     pub main_bitmap:Option<Background>,pub search_bitmap:Option<Background>,pub jump_bitmap:Option<Background>,pub submenu_bitmap:Option<Background>,
     pub submenu:u32,pub submenu_text:u32,
     pub selection:u32,pub selection_text:u32,pub secondary_selection:u32,pub secondary_selection_text:u32,
@@ -12,7 +15,7 @@ pub struct Theme{
     pub touch:bool,
 }
 impl Default for Theme{
-    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5,selection:0x47636a,selection_text:0xf2fbfa,secondary_selection:0x47636a,secondary_selection_text:0xf2fbfa,submenu_selection:0x527a85,submenu_selection_text:0xf2fbfa,touch:false}}
+    fn default()->Self{Self{main:0x182934,text:0xeaf4f5,secondary:0x293c44,secondary_text:0xeaf4f5,padding:[16;4],font:None,font_size:None,secondary_padding:[8;4],submenu_padding:[8;4],secondary_font:None,secondary_font_size:None,submenu_font:None,submenu_font_size:None,main_bitmap:None,search_bitmap:None,jump_bitmap:None,submenu_bitmap:None,submenu:0x182934,submenu_text:0xeaf4f5,selection:0x47636a,selection_text:0xf2fbfa,secondary_selection:0x47636a,secondary_selection_text:0xf2fbfa,submenu_selection:0x527a85,submenu_selection_text:0xf2fbfa,touch:false}}
 }
 /// Source SkinManager color fallback chain: system/immersive names followed
 /// by a literal RGB fallback. A lookup failure never fabricates a color.
@@ -160,19 +163,40 @@ pub fn theme_from_settings_with(settings:&SettingsText,lookup:&impl Fn(&str)->Op
     result.secondary_selection_text=selected_text(settings,"Main2_text_color",lookup).unwrap_or(result.selection_text);
     result.submenu_selection=selection_color(settings,"Submenu_selection",lookup).unwrap_or(result.submenu_selection);
     result.submenu_selection_text=selected_text(settings,"Submenu_text_color",lookup).unwrap_or(result.selection_text);
-    if let Some(padding)=settings.find("Main_padding"){
-        let p=tokens(padding,", \t");
-        if p.len()>=4{for (i,v) in p[..4].iter().enumerate(){if let Ok(value)=v.parse::<i32>(){result.padding[i]=value.clamp(0,64);}}}
-    }
-    if let Some(font)=settings.find("Main_font"){
-        let parts=tokens(font,", \t");
-        result.font=parts.first().filter(|s|!s.is_empty()).cloned();
-        result.font_size=parts.iter().skip(1).find_map(|s|s.parse::<f32>().ok()).filter(|n|*n>0.).map(|n|(n*96./72.).clamp(10.,28.));
-    }
+    let padding=|name:&str,mut fallback:[i32;4]|{
+        if let Some(value)=settings.find(name){
+            let p=tokens(value,", \t");
+            if p.len()>=4{for (i,v) in p[..4].iter().enumerate(){if let Ok(value)=v.parse::<i32>(){fallback[i]=value.clamp(0,64);}}}
+        }
+        fallback
+    };
+    let font=|name:&str|{
+        let parts=settings.find(name).map(|v|tokens(v,", \t")).unwrap_or_default();
+        let family=parts.first().filter(|s|!s.is_empty()&&!s.eq_ignore_ascii_case("none")).cloned();
+        let size=parts.iter().skip(1).find_map(|s|s.parse::<f32>().ok()).filter(|n|*n>0.).map(|n|(n*96./72.).clamp(10.,28.));
+        (family,size)
+    };
+    result.padding=padding("Main_padding",result.padding);
+    result.secondary_padding=padding("Main2_padding",result.secondary_padding);
+    result.submenu_padding=padding("Submenu_padding",result.submenu_padding);
+    (result.font,result.font_size)=font("Main_font");
+    (result.secondary_font,result.secondary_font_size)=font("Main2_font");
+    (result.submenu_font,result.submenu_font_size)=font("Submenu_font");
     result
 }
 #[cfg(test)]mod tests{
     use super::*;
+    #[test]fn individual_menu_regions_have_their_own_padding_and_fonts(){
+        let t=theme("Main_font=Segoe UI,12
+Main2_font=Tahoma,10
+Main2_padding=1,2,3,4
+Submenu_font=Arial,9
+Submenu_padding=4,3,2,1","",true);
+        assert_eq!(t.secondary_padding,[1,2,3,4]);
+        assert_eq!(t.submenu_padding,[4,3,2,1]);
+        assert_eq!(t.submenu_font.as_deref(),Some("Arial"));
+        assert_eq!(t.submenu_font_size,Some(12.));
+    }
     #[test]fn source_color_fallback_and_environment_flags(){
         let lookup=|name:&str|if name=="SystemMenu"{Some(0x123456)}else{None};
         assert_eq!(resolve_color("$Unknown|$SystemMenu|#ffffff",&lookup),Some(0xff123456));

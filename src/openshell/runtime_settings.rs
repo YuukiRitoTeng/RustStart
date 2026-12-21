@@ -98,7 +98,8 @@ impl RuntimeSettings {
         if let Some(key)=item.label.as_deref().and_then(|s|s.strip_prefix('$')){
             if let Some(label)=self.translations.find(key){return label.to_owned();}
         }
-        super::commands::item_label(item)
+        let fallback=super::commands::item_label(item);
+        if item.label.as_deref().is_some_and(|s|!s.starts_with('$')){fallback}else{self.ui_text(&fallback)}
     }
     /// Fixed GPUI interface labels use data-only translations too. The
     /// Chinese source label is a stable fallback; dynamic Shell names and

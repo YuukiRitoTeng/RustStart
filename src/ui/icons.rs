@@ -19,6 +19,19 @@ impl IconQueue{
     pub fn entry(&self,entry:&ruststart::Entry)->Option<PathBuf>{
         self.results.get(&entry.target).and_then(|p|p.clone()).or_else(||entry.icon.clone())
     }
+    fn command_key(item:&ruststart::openshell::custom_menu::MenuItem)->Option<String>{
+        if let Some(location)=&item.icon{
+            if location.eq_ignore_ascii_case("none"){return None;}
+            return Some(format!("ruststart-icon:{location}"));
+        }
+        if let Some(folder)=item.standard.and_then(|s|s.folders.first()){
+            return Some(format!("ruststart-folder-icon:{folder}"));
+        }
+        item.link.clone()
+    }
+    pub fn command(&self,item:&ruststart::openshell::custom_menu::MenuItem)->Option<PathBuf>{
+        self.results.get(&Self::command_key(item)?)?.clone()
+    }
     pub fn request(settings:&RuntimeSettings,node:&Node)->Option<Request>{
         if node.item.is_apps_folder{return None;}
         let invert=node.item.primary.is_modern&&settings.boolean("InvertMetroIcons",false);
@@ -27,6 +40,7 @@ impl IconQueue{
     pub fn for_row(settings:&RuntimeSettings,row:&RowAction)->Option<Request>{
         match row{
             RowAction::Node(n,_)=>Self::request(settings,n),
+            RowAction::Command(item)=>Self::command_key(item).map(|key|(key,false)),
             RowAction::Search(e) if e.kind==ruststart::Kind::App&&e.icon.is_none()=>Some((e.target.clone(),false)),
             _=>None,
         }
@@ -45,7 +59,11 @@ impl IconQueue{
 }
 pub(super) fn resolve(requests:Vec<Request>)->Vec<(String,Option<PathBuf>)>{
     requests.into_iter().map(|(target,invert)|{
-        let result=crate::platform::icon_for_target(&target).map(|path|if invert{crate::platform::monochrome_icon(&path).unwrap_or(path)}else{path});
+        let icon=if let Some(location)=target.strip_prefix("ruststart-icon:"){crate::platform::custom_icon(location)}
+        else if let Some(folder)=target.strip_prefix("ruststart-folder-icon:"){
+            crate::shell_port::known_targets(&[folder.to_owned()]).ok().and_then(|targets|targets.first().and_then(|path|crate::platform::icon_for_target(path)))
+        }else{crate::platform::icon_for_target(&target)};
+        let result=icon.map(|path|if invert{crate::platform::monochrome_icon(&path).unwrap_or(path)}else{path});
         (target,result)
     }).collect()
 }

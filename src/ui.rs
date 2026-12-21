@@ -1024,6 +1024,10 @@ impl Menu{
                 let arrow=node.clone();
                 row=row.child(div().id(SharedString::from(format!("folder-arrow-{}",node.target()))).px_2().child(if expanded{"⌄"}else{"›"})
                     .on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();if tree{this.toggle_tree(&arrow,cx)}else{this.activate_root_row(RowAction::Node(arrow.clone(),pinned),window,cx);}})));
+            }else if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
+                let jump=node.clone();
+                row=row.child(div().id(SharedString::from(format!("jump-arrow-{}",node.target()))).role(Role::Button).aria_label(self.settings.ui_text("跳转列表")).px_2().child("›")
+                    .on_click(cx.listener(move|this,_,_,cx|{cx.stop_propagation();this.show_jumps(jump.clone(),cx);})));
             }
         }
         if node.item.is_new && self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
@@ -1083,7 +1087,7 @@ impl Menu{
             }
         }
         div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
-            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label)).when(submenu,|s|s.child("›"))
+            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().flex().items_center().gap_2().when_some(self.icon_queue.command(&item),|d,path|d.child(img(path).size(px(self.icon_size("SmallIconSize",20.))))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label))).when(submenu,|s|s.child("›"))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
     }
@@ -1178,6 +1182,21 @@ impl Menu{
                     this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
                 }))));
         }
+        for (key,label) in [("SkinA","独立程序菜单皮肤"),("SkinVariationA","独立程序菜单变体")]{
+            let value=self.settings.text(key).unwrap_or_default();
+            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().child(format!("{label}：{value}")))
+                .child(control(format!("edit-{key}"),self.settings.ui_text("编辑"),false,cx.listener(move|this,_,window,cx|{
+                    let value=this.settings.text(key).unwrap_or_default();
+                    let input=cx.new(|cx|InputState::new(window,cx));
+                    input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                    this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
+                }))));
+        }
+        panel=panel.child(control("programs-skin-options","独立程序菜单皮肤选项",false,cx.listener(|this,_,window,cx|{
+            let value=this.settings.text("SkinOptionsA").unwrap_or_default();
+            let editor=cx.new(|cx|TextareaState::new(window,cx).rows(10).default_value(value));
+            this.navigate(Page::Customize("SkinOptionsA".into(),editor),cx);
+        })));
         panel=panel.child(control("skin-options",self.settings.ui_text("编辑皮肤选项"),false,cx.listener(move|this,_,window,cx|{
             let value=this.settings.text(options).unwrap_or_default();
             let editor=cx.new(|cx|TextareaState::new(window,cx).rows(10).default_value(value));
@@ -1409,7 +1428,7 @@ impl Render for Menu {
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let dpi=(window.scale_factor()*96.).round()as u32;
         if self.skin_dpi!=dpi{self.skin_dpi=dpi;self.update_theme();}
-        let hint=if self.settings.boolean("SearchHint",false){self.settings.text("SearchHintText").unwrap_or_default()}else{"搜索程序、文件或设置".to_owned()};
+        let hint=if self.settings.boolean("SearchHint",false){self.settings.text("SearchHintText").unwrap_or_default()}else{self.settings.ui_text("搜索程序、文件或设置")};
         if self.search_hint!=hint{
             self.search_hint=hint.clone();let search=self.search.clone();
             window.defer(cx,move|window,cx|search.update(cx,|state,cx|state.set_placeholder(hint,window,cx)));
@@ -1421,7 +1440,8 @@ impl Render for Menu {
         let query=self.search.read(cx).value().to_string();let searching=self.settings.integer("SearchBox",1)!=0&&!query.trim().is_empty()&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
         let layout=self.settings.menu();
         self.rows.borrow_mut().clear();
-        let mut body=div().id("menu-body").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll();
+        let mut body=div().id("menu-body").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll()
+            .on_scroll(cx.listener(|this,_,_,cx|{this.root_hover_epoch=this.root_hover_epoch.wrapping_add(1);this.root_hover=None;this.hover_tip=None;cx.notify();}));
         if searching{
             let autocomplete=self.settings.boolean("SearchAutoComplete",true)&&search_match::autocomplete_path(&query).is_some();
             let sections=self.result_sections(cx);
@@ -1490,7 +1510,9 @@ impl Render for Menu {
                     }
 
                     }
-                    let column_style=||div().w(px(214.)).flex_none().flex().flex_col().gap_1().p_2().rounded_lg().bg(rgba((self.theme.secondary<<8)|if self.theme.main_bitmap.is_some(){0}else{0x55})).text_color(rgb(self.theme.secondary_text));
+                    let column_style=||div().w(px(214.)).flex_none().flex().flex_col().gap_1()
+                        .pl(px(self.theme.secondary_padding[0]as f32)).pt(px(self.theme.secondary_padding[1]as f32)).pr(px(self.theme.secondary_padding[2]as f32)).pb(px(self.theme.secondary_padding[3]as f32))
+                        .when_some(self.theme.secondary_font.clone(),|d,font|d.font_family(font)).when_some(self.theme.secondary_font_size,|d,size|d.text_size(px(size))).rounded_lg().bg(rgba((self.theme.secondary<<8)|if self.theme.main_bitmap.is_some(){0}else{0x55})).text_color(rgb(self.theme.secondary_text));
                     let mut extra=Vec::new();let mut column=0usize;
                     for (i,item) in layout.items.iter().enumerate(){
                         if item.kind==ItemKind::ColumnBreak{

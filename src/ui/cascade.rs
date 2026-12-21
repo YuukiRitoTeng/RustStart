@@ -211,6 +211,7 @@ impl Popup{
     }
     fn hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
         if !over{if self.hover==Some(index){self.hover=None;self.hover_tip=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);cx.notify();}return;}
+        if self.settings.boolean("EnableTouch",true)&&window.last_input_was_touch(){return;}
         self.selected=Some(index);self.hover=Some(index);self.hover_epoch=self.hover_epoch.wrapping_add(1);
         let epoch=self.hover_epoch;self.hover_tip=None;
         if let Some(action)=self.rows.get(index){
@@ -288,7 +289,8 @@ impl Popup{
 }
 impl Render for Popup{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll().flex().gap_2();
+        let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll().flex().gap_2()
+            .on_scroll(cx.listener(|this,_,_,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.hover=None;this.hover_tip=None;cx.notify();}));
         let columns=row_columns(&self.rows);
         let widths=(0..=columns.last().copied().unwrap_or(0)).map(|i|{
             self.rows.iter().zip(&columns).filter(|(_,c)|**c==i).map(|(r,_)|r.label(&self.settings).chars().count()).max().unwrap_or(8)
@@ -347,7 +349,16 @@ impl Render for Popup{
                     }
                 }
             }
+            if let RowAction::Command(item)=&action{
+                if let Some(path)=self.icon_queue.command(item){row=row.child(img(path).size(px(24.)));}
+            }
             row=row.child(div().flex_1().text_sm().overflow_hidden().child(label));
+            if let RowAction::Node(node,_)=&action{
+                if !node.folder()&&self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
+                    let node=node.clone();
+                    row=row.child(div().id(SharedString::from(format!("popup-jump-arrow-{index}"))).role(Role::Button).aria_label(self.settings.ui_text("跳转列表")).px_2().child("›").on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();this.emit(Event::Jumps(node.clone()),window,cx);})));
+                }
+            }
             if over{
                 let arrow=action.clone();
                 row=row.child(div().id(SharedString::from(format!("popup-arrow-{index}"))).px_2().child("›").on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();this.emit(Event::Activate(arrow.clone()),window,cx);})));
@@ -370,14 +381,15 @@ impl Render for Popup{
             let elapsed=start.elapsed().as_millis() as u64;
             if elapsed<a.millis{window.request_animation_frame();a.visual(elapsed)}else{self.animation=None;(1.,0.)}
         }else{(1.,0.)};
-        let mut popup=div().relative().top(px(dy)).opacity(alpha).overflow_hidden().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
+        let mut popup=div().relative().top(px(dy)).opacity(alpha).overflow_hidden().id("cascade-popup").track_focus(&self.focus).size_full().pl(px(self.theme.submenu_padding[0]as f32)).pt(px(self.theme.submenu_padding[1]as f32)).pr(px(self.theme.submenu_padding[2]as f32)).pb(px(self.theme.submenu_padding[3]as f32)).rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
             .flex().flex_col().gap_1();
         if let Some(image)=background{popup=popup.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
         if let Some(tip)=&self.hover_tip{popup=popup.child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).p_2().rounded_md().bg(rgba(0x16252ef8)).text_color(rgb(0xeaf4f5)).text_xs().child(tip.clone()));}
         let scrolling=self.scroll.max_offset().y>px(0.);
         if scrolling{popup=popup.child(div().id("popup-scroll-up").w_full().text_center().cursor_pointer().child("⌃").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(false,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,false,this.settings.integer("SubMenuScrollSpeed",3));cx.notify();})));}
         popup.child(div().text_sm().px_2().py_1().child(self.title.clone()))
-            .when_some(self.theme.font.clone(),|d,font|d.font_family(font))
+            .when_some(self.theme.submenu_font.clone().or_else(||self.theme.font.clone()),|d,font|d.font_family(font))
+            .when_some(self.theme.submenu_font_size.or(self.theme.font_size),|d,n|d.text_size(px(n)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.keyboard(event,window,cx))).child(rows)
             .when(scrolling,|d|d.child(div().id("popup-scroll-down").w_full().text_center().cursor_pointer().child("⌄").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(true,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,true,this.settings.integer("SubMenuScrollSpeed",3));cx.notify();}))))
     }
@@ -437,7 +449,15 @@ impl Menu {
         let policy=spec.policy;
         let y=if policy.open_up{anchor.y-height.min(anchor.work.height)+32.}else{anchor.y};
         let (bounds,left)=cascade::place(anchor.area,anchor.work,y,column_width*columns as f32,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).is_some_and(|p|p.left));
-        let settings=self.settings.clone();let theme=self.theme.clone();
+        let settings=self.settings.clone();
+        let mut theme=self.theme.clone();
+        if matches!(action,RowAction::Command(item) if item.is_command("programs")||item.is_command("apps")){
+            match crate::skin_port::programs_skin(&settings,self.skin_dpi){
+                Ok(Some(value))=>theme=value,
+                Err(e) if settings.boolean("ReportSkinErrors",false)=>self.error=Some(format!("程序菜单皮肤读取失败：{e}")),
+                _=>{},
+            }
+        }
         let registry=self.hook.as_ref().map(HookSession::popup_registry);
         let root=cx.weak_entity();
         let options=WindowOptions{window_bounds:Some(WindowBounds::Windowed(Bounds{origin:point(px(bounds.x),px(bounds.y)),size:size(px(bounds.width),px(bounds.height))})),display_id:anchor.display,
@@ -478,6 +498,7 @@ impl Menu {
             if self.root_hover.as_ref()==Some(&key){self.root_hover=None;self.hover_tip=None;cx.notify();self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
             return;
         }
+        if self.settings.boolean("EnableTouch",true)&&window.last_input_was_touch(){return;}
         self.root_hover=Some(key);self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);let epoch=self.root_hover_epoch;self.hover_tip=None;cx.notify();
         let (tip,folder)=row_tip(&action);
         if let (Some(tip),Some((show,hide)))=(tip,menu_behavior::infotip_delay(&self.settings,folder)){

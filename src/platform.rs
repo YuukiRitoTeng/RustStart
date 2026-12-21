@@ -21,11 +21,20 @@ struct BitmapInfo { size: u32, width: i32, height: i32, planes: u16, bit_count: 
 #[link(name="ole32")]
 unsafe extern "system" { fn CoInitializeEx(reserved: Handle, mode: u32) -> HResult; fn CoUninitialize(); fn CoTaskMemFree(value: Handle); }
 #[link(name="shell32")]
-unsafe extern "system" { fn SHCreateItemFromParsingName(path: *const u16, bind: Handle, iid: *const Guid, out: *mut Handle) -> HResult; fn ShellExecuteW(hwnd: Handle, verb: *const u16, path: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize; }
+unsafe extern "system" { fn SHCreateItemFromParsingName(path: *const u16, bind: Handle, iid: *const Guid, out: *mut Handle) -> HResult; fn ExtractIconExW(path:*const u16,index:i32,large:*mut Handle,small:*mut Handle,count:u32)->u32; fn ShellExecuteW(hwnd: Handle, verb: *const u16, path: *const u16, args: *const u16, dir: *const u16, show: i32) -> isize; }
 #[link(name="gdi32")]
-unsafe extern "system" { fn GetObjectW(obj: Handle, size: i32, out: Handle) -> i32; fn GetDIBits(dc: Handle, bitmap: Handle, start: u32, count: u32, bits: Handle, info: *mut BitmapInfo, usage: u32) -> i32; fn DeleteObject(obj: Handle) -> i32; }
+unsafe extern "system" { fn GetObjectW(obj: Handle, size: i32, out: Handle) -> i32; fn GetDIBits(dc: Handle, bitmap: Handle, start: u32, count: u32, bits: Handle, info: *mut BitmapInfo, usage: u32) -> i32; fn DeleteObject(obj: Handle) -> i32;
+    fn CreateCompatibleDC(dc:Handle)->Handle;
+    fn DeleteDC(dc:Handle)->i32;
+    fn CreateDIBSection(dc:Handle,info:*const BitmapInfo,usage:u32,bits:*mut Handle,section:Handle,offset:u32)->Handle;
+    fn SelectObject(dc:Handle,obj:Handle)->Handle;
+    fn GdiFlush()->i32;
+}
 #[link(name="user32")]
-unsafe extern "system" { fn GetDC(hwnd: Handle) -> Handle; fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32; fn LockWorkStation() -> i32; }
+unsafe extern "system" { fn GetDC(hwnd: Handle) -> Handle; fn ReleaseDC(hwnd: Handle, dc: Handle) -> i32; fn LockWorkStation() -> i32;
+    fn DrawIconEx(dc:Handle,x:i32,y:i32,icon:Handle,cx:i32,cy:i32,step:u32,brush:Handle,flags:u32)->i32;
+    fn DestroyIcon(icon:Handle)->i32;
+}
 #[link(name="PowrProf")]
 unsafe extern "system" { fn SetSuspendState(hibernate: u8, force: u8, disable_wake: u8) -> u8; }
 
@@ -156,6 +165,63 @@ impl Power {
     }
 }
 
+/// Open-Shell's custom icon path uses a final comma followed by a resource
+/// ID (negative index for the Shell API). Load bare DLL names from System32,
+/// never from the current working directory.
+pub(crate) fn custom_icon(location:&str)->Option<PathBuf>{
+    if location.eq_ignore_ascii_case("none"){return None;}
+    let expanded=crate::shell_port::expand_environment(location).ok()?;
+    let (file,index)=expanded.rsplit_once(',').and_then(|(path,id)|id.trim().parse::<i32>().ok().and_then(|id|id.checked_neg().map(|i|(path,i)))).unwrap_or((expanded.as_str(),0));
+    let file=file.trim().trim_matches('"');
+    if file.is_empty(){return icon_for_target("shell:AppsFolder");}
+    let raw=PathBuf::from(file);
+    let path=if raw.is_absolute(){raw}else{
+        if raw.components().count()!=1{return None;}
+        PathBuf::from(std::env::var_os("SystemRoot")?).join("System32").join(raw)
+    };
+    if !path.is_file(){return None;}
+    if path.extension().is_some_and(|e|e.eq_ignore_ascii_case("png")){return Some(path);}
+    let key=format!("custom-icon:{}:{index}",path.display());
+    let output=icon_path(&key)?;
+    if output.is_file(){return Some(output);}
+    // HICON and GDI bitmap remain owned by this worker for the whole conversion.
+    let mut handle=ptr::null_mut();
+    if unsafe{ExtractIconExW(wide(&path.to_string_lossy()).as_ptr(),index,&mut handle,ptr::null_mut(),1)}!=1||handle.is_null(){return None;}
+    struct Icon(Handle);impl Drop for Icon{fn drop(&mut self){unsafe{DestroyIcon(self.0)};}}
+    struct Dc(Handle);impl Drop for Dc{fn drop(&mut self){unsafe{DeleteDC(self.0)};}}
+    let icon=Icon(handle);let dc=Dc(unsafe{CreateCompatibleDC(ptr::null_mut())});
+    if dc.0.is_null(){return None;}
+    let info=BitmapInfo{size:40,width:48,height:-48,planes:1,bit_count:32,compression:0,size_image:0,xppm:0,yppm:0,clr_used:0,clr_important:0,colors:[0]};
+    let mut bits=ptr::null_mut();
+    let bitmap=GdiBitmap(unsafe{CreateDIBSection(dc.0,&info,0,&mut bits,ptr::null_mut(),0)});
+    if bitmap.0.is_null()||bits.is_null(){return None;}
+    let old=unsafe{SelectObject(dc.0,bitmap.0)};
+    if old.is_null()||old as isize == -1{return None;}
+    let result=(||{
+        // SAFETY: CreateDIBSection created exactly this bounded 48x48 BGRA buffer,
+        // which stays selected into this private DC until conversion finishes.
+        let pixels=unsafe{std::slice::from_raw_parts_mut(bits.cast::<u8>(),48*48*4)};
+        pixels.fill(0);
+        if unsafe{DrawIconEx(dc.0,0,0,icon.0,48,48,0,ptr::null_mut(),3)}==0{return None;}
+        unsafe{GdiFlush();}
+        let mut rgba=pixels.to_vec();
+        if rgba.chunks_exact(4).all(|p|p[3]==0){
+            // Legacy AND/XOR masks: derive alpha by comparing black and white
+            // backdrops instead of treating all black pixels as transparent.
+            pixels.fill(255);
+            if unsafe{DrawIconEx(dc.0,0,0,icon.0,48,48,0,ptr::null_mut(),3)}==0{return None;}
+            unsafe{GdiFlush();}
+            for (black,white) in rgba.chunks_exact_mut(4).zip(pixels.chunks_exact(4)){
+                let difference=white[..3].iter().zip(&black[..3]).map(|(w,b)|w.saturating_sub(*b)as u16).sum::<u16>()/3;
+                black[3]=(255-difference)as u8;
+            }
+        }
+        for p in rgba.chunks_exact_mut(4){p.swap(0,2);if p[3]>0&&p[3]<255{let a=p[3]as u32;for c in &mut p[..3]{*c=((*c as u32*255/a).min(255))as u8;}}}
+        save_icon(&output,&rgba,48,48)
+    })();
+    unsafe{SelectObject(dc.0,old);}
+    result
+}
 /// Colorize only a grayscale modern-app icon, keeping its original alpha
 /// and leaving the ordinary cached PNG untouched (ItemManager.cpp).
 pub(crate) fn monochrome_icon(path:&Path)->Option<PathBuf>{

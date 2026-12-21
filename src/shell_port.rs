@@ -638,23 +638,53 @@ pub fn search_uri(query:&str)->String{
     }
     uri
 }
+/// Cache the last fully enumerated directory while the user changes only
+/// the final path component, matching SearchManager's LastAutoCompletePath.
+#[derive(Clone,Default)]
+pub struct AutocompleteCache(std::sync::Arc<std::sync::Mutex<Option<(String,std::sync::Arc<Vec<Entry>>)>>>);
+impl AutocompleteCache{
+    pub fn clear(&self){if let Ok(mut data)=self.0.lock(){*data=None;}}
+    pub fn search(&self,path:&str,filter:&str,cancel:&std::sync::atomic::AtomicU64,request:u64)->Result<Vec<Entry>,String>{
+        use std::sync::atomic::Ordering;
+        let cached=self.0.lock().ok().and_then(|data|data.as_ref().filter(|(directory,_)|directory==path).map(|(_,items)|items.clone()));
+        let items=if let Some(items)=cached{items}else{
+            let items=std::sync::Arc::new(autocomplete_items(path,cancel,request)?);
+            // A superseded enumeration is incomplete and never becomes the
+            // directory cache, even if its worker finished after a new query.
+            if cancel.load(Ordering::Acquire)!=request{return Ok(Vec::new());}
+            if let Ok(mut data)=self.0.lock(){if cancel.load(Ordering::Acquire)==request{*data=Some((path.to_owned(),items.clone()));}}
+            items
+        };
+        Ok(autocomplete_filter(&items,filter,cancel,request))
+    }
+}
+fn autocomplete_filter(items:&[Entry],filter:&str,cancel:&std::sync::atomic::AtomicU64,request:u64)->Vec<Entry>{
+    use std::sync::atomic::Ordering;
+    #[link(name="shlwapi")]
+    unsafe extern "system"{fn PathMatchSpecW(file:*const u16,spec:*const u16)->i32;}
+    let pattern=wide(&format!("{filter}*"));
+    items.iter().take_while(|_|cancel.load(Ordering::Acquire)==request)
+        .filter(|entry|filter.is_empty()||unsafe{PathMatchSpecW(wide(&entry.name).as_ptr(),pattern.as_ptr())}!=0)
+        .take(200).cloned().collect()
+}
+#[cfg(test)]
 pub fn autocomplete_search(path:&str,filter:&str,cancel:&std::sync::atomic::AtomicU64,request:u64)->Result<Vec<Entry>,String>{
+    AutocompleteCache::default().search(path,filter,cancel,request)
+}
+fn autocomplete_items(path:&str,cancel:&std::sync::atomic::AtomicU64,request:u64)->Result<Vec<Entry>,String>{
     use std::sync::atomic::Ordering;
     // Shell attribute bits as used by Source CollectSearchItems.
     const FOLDER:u32=0x2000_0000;
     const STREAM:u32=0x0040_0000;
     const LINK:u32=0x0001_0000;
     const HIDDEN:u32=0x0008_0000;
-    #[link(name="shlwapi")]
-    unsafe extern "system"{fn PathMatchSpecW(file:*const u16,spec:*const u16)->i32;}
     let _apartment=Apartment::new()?;
     let dir=parse(&expand_environment(path)?)?;
     let attr=result(unsafe{dir.GetAttributes(SFGAO_FLAGS(FOLDER|STREAM|LINK))})?;
     if attr.0 != FOLDER{return Ok(Vec::new());}
     let enumerator:IEnumShellItems=result(unsafe{dir.BindToHandler(None,&BHID_EnumItems)})?;
-    let pattern=wide(&format!("{filter}*"));
     let mut entries=Vec::new();
-    while entries.len()<200&&cancel.load(Ordering::Acquire)==request{
+    while cancel.load(Ordering::Acquire)==request{
         let mut row=[None];let mut count=0;
         result(unsafe{enumerator.Next(&mut row,Some(&mut count))})?;
         if count==0{break;}
@@ -662,7 +692,6 @@ pub fn autocomplete_search(path:&str,filter:&str,cancel:&std::sync::atomic::Atom
         let Ok(attrs)=(unsafe{item.GetAttributes(SFGAO_FLAGS(FOLDER|HIDDEN))})else{continue;};
         if attrs.0&HIDDEN!=0{continue;}
         let Some(name)=display(&item,SIGDN_PARENTRELATIVEEDITING).or_else(||display(&item,SIGDN_NORMALDISPLAY))else{continue;};
-        if unsafe{PathMatchSpecW(wide(&name).as_ptr(),pattern.as_ptr())}==0{continue;}
         let Some(mut target)=display(&item,SIGDN_FILESYSPATH)else{continue;};
         let folder=attrs.0&FOLDER!=0;
         if folder&&!target.ends_with('\\'){target.push('\\');}
@@ -1035,6 +1064,24 @@ mod tests {
         let actual=PathBuf::from(display(&item,SIGDN_FILESYSPATH).unwrap());
         assert_eq!(actual.canonicalize().unwrap(),root.canonicalize().unwrap());
         assert!(search_scope(&[]).is_err());
+    }
+    #[test]
+    fn autocomplete_reuses_completed_folder_until_reset(){
+        let dir=std::env::temp_dir().join(format!("RustStart-completion-test-{}-{}",std::process::id(),std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        fs::create_dir(&dir).unwrap();
+        struct Temp(PathBuf);impl Drop for Temp{fn drop(&mut self){let _=fs::remove_dir_all(&self.0);}}
+        let _temp=Temp(dir.clone());
+        fs::write(dir.join("first.txt"),b"one").unwrap();
+        let cache=AutocompleteCache::default();
+        let ticket=std::sync::atomic::AtomicU64::new(1);
+        let path=dir.to_string_lossy();
+        assert_eq!(cache.search(&path,"first",&ticket,1).unwrap().len(),1);
+        fs::write(dir.join("second.txt"),b"two").unwrap();
+        ticket.store(2,std::sync::atomic::Ordering::Release);
+        assert!(cache.search(&path,"second",&ticket,2).unwrap().is_empty());
+        cache.clear();
+        assert_eq!(cache.search(&path,"second",&ticket,2).unwrap().len(),1);
+        assert!(cache.search(&path,"second",&ticket,1).unwrap().is_empty());
     }
     #[test]
     fn dropped_file_copy_and_link_keep_the_source(){

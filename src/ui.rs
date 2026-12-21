@@ -81,6 +81,7 @@ struct Menu {
     path_results:Vec<Entry>,
     search_warning:Option<String>,
     search_ticket:Arc<AtomicU64>,
+    autocomplete_cache:shell_port::AutocompleteCache,
     folder_ticket:u64,
     catalog_ticket:u64,
     last_refresh:Option<Instant>,
@@ -164,7 +165,7 @@ impl Menu{
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),scroll_epoch:0,rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),icon_queue:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
-            context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
+            context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
         if this.settings.boolean("Update",true){this.check_updates(false,cx);}
@@ -357,6 +358,8 @@ impl Menu{
         self.indexed.clear();self.path_results.clear();self.search_warning=None;self.searching=false;
         let autocomplete=self.settings.boolean("SearchAutoComplete",true).then(||search_match::autocomplete_path(&query)).flatten();
         let path_mode=autocomplete.is_some();
+        if !path_mode{self.autocomplete_cache.clear();}
+        let autocomplete_cache=self.autocomplete_cache.clone();
         let files=self.settings.boolean("SearchFiles",true);
         let path=self.settings.boolean("SearchPrograms",true)&&self.settings.boolean("SearchPath",true);
         let subword=self.settings.boolean("SearchSubWord",true);
@@ -369,7 +372,7 @@ impl Menu{
             std::thread::sleep(std::time::Duration::from_millis(180));
             if cancel.load(Ordering::Acquire)!=ticket {return (Vec::new(),Ok(Vec::new()));}
             if let Some((directory,filter))=autocomplete{
-                return (Vec::new(),shell_port::autocomplete_search(&directory,&filter,&cancel,ticket));
+                return (Vec::new(),autocomplete_cache.search(&directory,&filter,&cancel,ticket));
             }
             let paths=if path{shell_port::path_search(query.trim(),subword,&cancel,ticket)}else{Vec::new()};
             let indexed=if files{shell_port::indexed_search(query,contents,scopes,cancel,ticket)}else{Ok(Vec::new())};

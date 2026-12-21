@@ -580,7 +580,7 @@ impl Menu{
     fn program_tree(&self,cx:&mut Context<Self>)->AnyElement{
         let mut tree=div().flex().flex_col().gap_1();
         for (i,(node,depth,loading)) in self.tree_rows().into_iter().enumerate(){
-            tree=tree.child(div().pl(px((depth.min(10)*14)as f32)).child(self.node_row(&node,false,format!("tree-{depth}-{i}"),false,cx)));
+            tree=tree.child(div().when(self.settings.rtl(),|d|d.pr(px((depth.min(10)*14)as f32))).when(!self.settings.rtl(),|d|d.pl(px((depth.min(10)*14)as f32))).child(self.node_row(&node,false,format!("tree-{depth}-{i}"),false,cx)));
             if loading{tree=tree.child(div().pl(px(((depth+1).min(10)*14)as f32+8.)).text_xs().child("正在加载…"));}
         }
         tree.into_any_element()
@@ -858,7 +858,8 @@ impl Menu{
         pair
     }
     fn handle_menu_key(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
-        let key=event.keystroke.key.as_str();
+        let physical_key=event.keystroke.key.as_str();
+        let key=if self.settings.rtl(){match physical_key{"left"=>"right","right"=>"left",_=>physical_key}}else{physical_key};
         let modifiers=event.keystroke.modifiers;
         let is_editor=matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Backup(_)|Page::Customize(_, _));
         let query=self.search.read(cx).value().to_string();
@@ -1007,9 +1008,11 @@ impl Menu{
         let selection=self.theme.selection;let selection_text=self.theme.selection_text;
         let display_name=if let Some(i)=recent_number{format!("{}. {}",(i+1)%10,node.name())}else{node.name().to_owned()};
         let expanded=tree&&self.tree_expanded(node);
+        let rtl=self.settings.rtl();
+        let submenu_open=expanded||self.popups.iter().any(|p|p.key==format!("node:{}",node.target().to_lowercase()));
         let id=format!("{id}-{}",node.target());
         let (focus,anchor)=self.row_focus(&id,0,RowAction::Node(node.clone(),pinned),cx);
-        let mut row=div().id(SharedString::from(id)).role(if tree{Role::TreeItem}else{Role::MenuItem}).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
+        let mut row=div().id(SharedString::from(id)).role(if tree{Role::TreeItem}else{Role::MenuItem}).aria_label(display_name.clone()).when(folder,|d|d.aria_expanded(submenu_open)).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
             .on_click(cx.listener(move|this,_,window,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{if n.folder()&&!n.item.is_apps_folder&&this.settings.boolean("SingleClickFolders",false){
                     this.open_folder_target(&n,cx);
                 }else{this.activate_root_row(RowAction::Node(n.clone(),pinned),window,cx);}}));
@@ -1018,11 +1021,11 @@ impl Menu{
             row=row.w(px(102.)).h(px(self.icon_size("LargeIconSize",34.).max(34.)+54.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
                 .child(icon(node,self.icon_size("LargeIconSize",34.),&self.icon_queue)).child(div().max_w_full().text_sm().overflow_hidden().child(display_name.clone()));
         }else{
-            row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.),&self.icon_queue))
+            row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().when(rtl,|d|d.flex_row_reverse().text_right()).child(icon(node,self.icon_size("SmallIconSize",24.),&self.icon_queue))
                 .child(div().flex_1().overflow_hidden().text_sm().child(display_name));
             if folder{
                 let arrow=node.clone();
-                row=row.child(div().id(SharedString::from(format!("folder-arrow-{}",node.target()))).px_2().child(if expanded{"⌄"}else{"›"})
+                row=row.child(div().id(SharedString::from(format!("folder-arrow-{}",node.target()))).px_2().role(Role::Button).aria_label(self.settings.ui_text("展开")).child(if expanded{"⌄"}else if rtl{"‹"}else{"›"})
                     .on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();if tree{this.toggle_tree(&arrow,cx)}else{this.activate_root_row(RowAction::Node(arrow.clone(),pinned),window,cx);}})));
             }else if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
                 let jump=node.clone();
@@ -1086,8 +1089,8 @@ impl Menu{
                     .into_any_element();
             }
         }
-        div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
-            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().flex().items_center().gap_2().when_some(self.icon_queue.command(&item),|d,path|d.child(img(path).size(px(self.icon_size("SmallIconSize",20.))))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label))).when(submenu,|s|s.child("›"))
+        div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer().when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).when(submenu,|d|d.aria_expanded(self.popups.iter().any(|p|p.key==format!("command:{}",item.name))))
+            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().flex().items_center().gap_2().when_some(self.icon_queue.command(&item),|d,path|d.child(img(path).size(px(self.icon_size("SmallIconSize",20.))))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label))).when(submenu,|s|s.child(if self.settings.rtl(){"‹"}else{"›"}))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
     }
@@ -1369,6 +1372,25 @@ impl Menu{
         }
         panel=panel.child(div().text_sm().child(self.settings.ui_text("最近程序访问键"))).child(keys);
         panel=panel.child(control("frequent-programs",self.settings.ui_text("常用程序（Windows 使用记录）"),self.settings.integer("RecentPrograms",1)==2,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(2),cx))));
+        if self.settings.style()!=MenuStyle::Win7{
+            panel=panel.child(div().text_lg().child(self.settings.ui_text("经典菜单特殊项目")));
+            for (key,label) in [
+                ("Computer","此电脑"),("Favorites","收藏夹"),("Documents","最近文档"),("UserFiles","用户文件"),("UserDocuments","文档"),
+                ("UserPictures","图片"),("ControlPanel","控制面板"),("Network","网络"),("Printers","打印机"),("Shutdown","关机菜单"),
+            ]{
+                let mut choices=div().flex().flex_wrap().gap_1();
+                for (value,name) in [(0,"不显示"),(1,"链接"),(2,"展开为菜单")]{
+                    choices=choices.child(control(format!("special-{key}-{value}"),self.settings.ui_text(name),self.settings.integer(key,1)==value,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(value),cx))));
+                }
+                panel=panel.child(div().flex().items_center().justify_between().gap_1().child(self.settings.ui_text(label)).child(choices));
+            }
+            for (key,label) in [("ControlPanelCategories","控制面板类别视图"),("LogOff","显示注销"),("Undock","显示断开扩展坞"),("Search","显示搜索菜单"),("ShowAppsMenu","显示打包应用"),("Help","显示帮助"),("Run","显示运行")]{
+                if !self.settings.enabled(key){continue;}
+                let enabled=self.settings.boolean(key,false);
+                panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label))
+                    .child(control(format!("special-{key}"),self.settings.ui_text(if enabled{"开启"}else{"关闭"}),enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
+            }
+        }
         panel=panel.child(control("customize",self.settings.ui_text("自定义菜单"),false,cx.listener(|this,_,window,cx|{
             let key=match this.settings.style(){MenuStyle::Classic1=>"MenuItems1",MenuStyle::Classic2=>"MenuItems2",MenuStyle::Win7=>"MenuItems7"};
             let text=this.settings.text(key).unwrap_or_default();
@@ -1462,10 +1484,10 @@ impl Render for Menu {
                 let target=entry.target.clone();let name=entry.name.clone();let selected=index==self.selected;
                 let id=format!("result-{index}-{}",entry.target);
                 let (focus,anchor)=self.row_focus(&id,0,RowAction::Search(entry.clone()),cx);
-                let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_md().px_3().py_2().flex().items_center().gap_3().cursor_pointer()
+                let mut row=div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(name.clone()).aria_selected(selected).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_md().px_3().py_2().flex().items_center().gap_3().cursor_pointer()
                     .bg(rgba(if selected{0x426d768c}else{0x00000000})).hover(|s|s.bg(rgba(0x47636a8c)));
                 if let Some(path)=self.icon_queue.entry(entry){row=row.child(img(path).size(px(26.)));}
-                row=row.child(div().flex_1().text_sm().child(name)).child(div().text_xs().text_color(rgb(0xb6cbd2)).child(match entry.kind{Kind::App=>"应用",Kind::File=>"文件",Kind::Setting=>"设置"}))
+                row=row.when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).child(div().flex_1().text_sm().child(name)).child(div().text_xs().text_color(rgb(0xb6cbd2)).child(match entry.kind{Kind::App=>"应用",Kind::File=>"文件",Kind::Setting=>"设置"}))
                     .on_click(cx.listener(move|this,_,_,cx|this.launch(&target,None,false,cx)));
                 list=list.child(row);index+=1;
                 }
@@ -1525,7 +1547,7 @@ impl Render for Menu {
                             let col=extra.pop().expect("column exists");extra.push(col.child(row));
                         }
                     }
-                    let mut columns=div().id("root-columns").w_full().flex().gap_4().p_2().overflow_x_scroll().child(left);
+                    let mut columns=div().id("root-columns").w_full().flex().when(self.settings.rtl(),|d|d.flex_row_reverse()).gap_4().p_2().overflow_x_scroll().child(left);
                     for col in extra{columns=columns.child(col);}
                     body=body.child(columns);
                 }
@@ -1693,7 +1715,7 @@ impl Render for Menu {
             let elapsed=start.elapsed().as_millis() as u64;
             if elapsed<a.millis{window.request_animation_frame();a.visual(elapsed)}else{self.animation=None;(1.,0.)}
         }else{(1.,0.)};
-        let mut shell=div().relative().top(px(animation_y)).opacity(animation_opacity).overflow_hidden().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
+        let mut shell=div().relative().top(px(animation_y)).opacity(animation_opacity).overflow_hidden().id("ruststart-menu").role(if matches!(self.page,Page::Settings|Page::Rename(..)|Page::CreateItem(..)|Page::Recycle(..)|Page::EditSetting(..)|Page::Backup(..)|Page::Customize(..)){Role::Group}else{Role::Menu}).aria_label(self.settings.ui_text("开始")).track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
             .bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.main)<<8)|opacity})).text_color(rgb(self.theme.text))
             .when_some(self.theme.font.clone(),|s,font|s.font_family(font)).when_some(self.theme.font_size,|s,size|s.text_size(px(size)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.handle_menu_key(event,window,cx)));
@@ -1819,7 +1841,7 @@ impl Render for Menu {
         if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
         let picture=self.settings.text("UserPicturePath").map(std::path::PathBuf::from).filter(|p|p.is_file());
         let user=self.settings.text("MenuUsername").filter(|n|!n.trim().is_empty()&&self.settings.style()!=MenuStyle::Win7).unwrap_or_else(||std::env::var("USERNAME").unwrap_or_else(|_|"当前用户".into()));
-        shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between()
+        shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between().when(self.settings.rtl(),|d|d.flex_row_reverse())
             .child(div().flex().items_center().gap_2().child(div().id("user-picture-command").size(px(32.)).role(Role::Button).aria_label("账户头像").cursor_pointer().rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(if let Some(path)=picture{img(path).size(px(32.)).into_any_element()}else{div().child(user.chars().next().unwrap_or('?').to_string()).into_any_element()})
                 .on_click(cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserPictureCommand").unwrap_or_default();this.run_custom(&cmd,cx);})))
                 .child(control("user-name-command",user,false,cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserNameCommand").unwrap_or_default();this.run_custom(&cmd,cx);}))))

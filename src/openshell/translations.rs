@@ -60,3 +60,16 @@ pub fn english_ui(label:&str)->Option<&'static str>{
     static EN:OnceLock<HashMap<String,String>>=OnceLock::new();
     EN.get_or_init(||serde_json::from_str(include_str!("ui_en.json")).expect("bundled English UI translations")).get(label).map(String::as_str)
 }
+
+/// Open-Shell uses the active UI language for RTL layout. Preserve that
+/// direction independently of the Windows display language and taskbar.
+pub fn rtl_language(locale:&str)->bool{
+    let tag=locale.to_ascii_lowercase();
+    let parts=tag.split(['-','_']).collect::<Vec<_>>();
+    if parts.contains(&"latn"){return false;}
+    parts.contains(&"arab")||parts.contains(&"hebr")||matches!(parts.first().copied(),Some("ar"|"fa"|"he"|"iw"|"ur"|"ps"|"dv"|"yi"|"ckb"))
+}
+#[test]fn direction_follows_script_and_language(){
+    assert!(rtl_language("ar-SA")&&rtl_language("he-IL")&&rtl_language("ku-Arab"));
+    assert!(!rtl_language("zh-CN")&&!rtl_language("ku-Latn")&&!rtl_language("fa-Latn"));
+}

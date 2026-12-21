@@ -112,6 +112,7 @@ impl RuntimeSettings {
         }
         label.to_owned()
     }
+    pub fn rtl(&self)->bool{self.text("Language").is_some_and(|tag|super::translations::rtl_language(&tag))}
     pub fn boolean(&self,name:&str, fallback:bool)->bool {match self.value(name){Some(SettingValue::Bool(v))=>v,_=>fallback}}
     pub fn integer(&self,name:&str,fallback:i64)->i64 {match self.value(name){Some(SettingValue::Int(v))=>v,_=>fallback}}
     pub fn text(&self,name:&str)->Option<String> {match self.value(name){Some(SettingValue::Text(v))=>Some(v),_=>None}}

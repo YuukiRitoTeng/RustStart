@@ -73,7 +73,7 @@ fn row_columns(rows:&[RowAction])->Vec<usize>{
 }
 #[derive(Clone)]
 enum Event { NativeDrag(String), OpenFolder(Node), Jumps(Node), Activate(RowAction), Hover(RowAction), Context(Node,bool), Drop(PendingDrop), SaveOrder(String,Vec<u32>), Close }
-pub(super) struct PopupRecord { key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool,policy:cascade::Policy }
+pub(super) struct PopupRecord { pub(super) key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool,policy:cascade::Policy }
 type Registry=Arc<Mutex<Vec<usize>>>;
 struct Registration { registry:Registry, hwnd:usize, accessibility:bool }
 impl Registration{
@@ -238,7 +238,8 @@ impl Popup{
         }).detach();cx.notify();
     }
     fn keyboard(&mut self,event:&KeyDownEvent,window:&mut Window,cx:&mut Context<Self>){
-        let k=event.keystroke.key.as_str();let modifiers=event.keystroke.modifiers;
+        let physical_key=event.keystroke.key.as_str();
+        let k=if self.settings.rtl(){match physical_key{"left"=>"right","right"=>"left",_=>physical_key}}else{physical_key};let modifiers=event.keystroke.modifiers;
         if modifiers.control||modifiers.platform{return;}
         let rows=self.rows.iter().enumerate().filter(|(_,r)|selectable(r,&self.settings)).map(|(i,_)|i).collect::<Vec<_>>();
         let current=self.selected.and_then(|i|rows.iter().position(|r|*r==i));
@@ -289,7 +290,7 @@ impl Popup{
 }
 impl Render for Popup{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll().flex().gap_2()
+        let mut rows=div().id("cascade-items").track_scroll(&self.scroll).flex_1().min_h(px(0.)).overflow_y_scroll().overflow_x_scroll().flex().when(self.settings.rtl(),|d|d.flex_row_reverse()).gap_2()
             .on_scroll(cx.listener(|this,_,_,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.hover=None;this.hover_tip=None;cx.notify();}));
         let columns=row_columns(&self.rows);
         let widths=(0..=columns.last().copied().unwrap_or(0)).map(|i|{
@@ -313,7 +314,7 @@ impl Render for Popup{
             let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&self.settings.item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
             let action=action.clone();let over=expandable(&action,&self.settings);
             let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
-            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::MenuItem).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()
+            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::MenuItem).aria_label(label.clone()).aria_selected(self.selected==Some(index)).flex().when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()
                 .when(self.selected==Some(index),|d|d.bg(rgb(selection)).text_color(rgb(selection_text))).hover(move|d|d.bg(rgb(selection)).text_color(rgb(selection_text)))
                 .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_row(index,*hover,window,cx)))
                 .on_click(cx.listener({let action=action.clone();move|this,_,window,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.selected=Some(index);if let RowAction::Node(n,_) = &action{
@@ -361,7 +362,7 @@ impl Render for Popup{
             }
             if over{
                 let arrow=action.clone();
-                row=row.child(div().id(SharedString::from(format!("popup-arrow-{index}"))).px_2().child("›").on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();this.emit(Event::Activate(arrow.clone()),window,cx);})));
+                row=row.child(div().id(SharedString::from(format!("popup-arrow-{index}"))).px_2().child(if self.settings.rtl(){"‹"}else{"›"}).on_click(cx.listener(move|this,_,window,cx|{cx.stop_propagation();this.emit(Event::Activate(arrow.clone()),window,cx);})));
             }
             column=column.child(row);
         }
@@ -381,7 +382,7 @@ impl Render for Popup{
             let elapsed=start.elapsed().as_millis() as u64;
             if elapsed<a.millis{window.request_animation_frame();a.visual(elapsed)}else{self.animation=None;(1.,0.)}
         }else{(1.,0.)};
-        let mut popup=div().relative().top(px(dy)).opacity(alpha).overflow_hidden().id("cascade-popup").track_focus(&self.focus).size_full().pl(px(self.theme.submenu_padding[0]as f32)).pt(px(self.theme.submenu_padding[1]as f32)).pr(px(self.theme.submenu_padding[2]as f32)).pb(px(self.theme.submenu_padding[3]as f32)).rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
+        let mut popup=div().relative().top(px(dy)).opacity(alpha).overflow_hidden().id("cascade-popup").role(Role::Menu).aria_label(self.title.clone()).track_focus(&self.focus).size_full().pl(px(self.theme.submenu_padding[0]as f32)).pt(px(self.theme.submenu_padding[1]as f32)).pr(px(self.theme.submenu_padding[2]as f32)).pb(px(self.theme.submenu_padding[3]as f32)).rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
             .flex().flex_col().gap_1();
         if let Some(image)=background{popup=popup.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
         if let Some(tip)=&self.hover_tip{popup=popup.child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).p_2().rounded_md().bg(rgba(0x16252ef8)).text_color(rgb(0xeaf4f5)).text_xs().child(tip.clone()));}
@@ -448,7 +449,7 @@ impl Menu {
         spec.select_last=!hover&&self.settings.boolean("SelectLastShutdown",false)&&matches!(action,RowAction::Command(i) if i.is_command("shutdown_box"));
         let policy=spec.policy;
         let y=if policy.open_up{anchor.y-height.min(anchor.work.height)+32.}else{anchor.y};
-        let (bounds,left)=cascade::place(anchor.area,anchor.work,y,column_width*columns as f32,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).is_some_and(|p|p.left));
+        let (bounds,left)=cascade::place(anchor.area,anchor.work,y,column_width*columns as f32,height,depth.checked_sub(1).and_then(|i|self.popups.get(i)).map_or(self.settings.rtl(),|p|p.left));
         let settings=self.settings.clone();
         let mut theme=self.theme.clone();
         if matches!(action,RowAction::Command(item) if item.is_command("programs")||item.is_command("apps")){

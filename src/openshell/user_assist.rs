@@ -32,6 +32,16 @@ pub fn ignored_link(name:&str)->bool {
     ["DOCUMENTATION","HELP","INSTALL","MORE INFO","READ ME","READ FIRST","README","REMOVE","SETUP","SUPPORT","WHAT'S NEW"]
         .iter().any(|word|name.contains(word))
 }
+/// Source g_MfuIgnoreExes: exclude utility/installer targets even when
+/// the Start-menu shortcut has a different display name.
+pub fn ignored_executable(target: &str) -> bool {
+    let name = target.rsplit(['\\','/']).next().unwrap_or(target).to_uppercase();
+    ["APPLAUNCH.EXE","CONTROL.EXE","DFSVC.EXE","DLLHOST.EXE","GUESTMODEMSG.EXE",
+     "HH.EXE","INSTALL.EXE","ISUNINST.EXE","LNKSTUB.EXE","MMC.EXE","MSHTA.EXE",
+     "MSIEXEC.EXE","MSOOBE.EXE","RUNDLL32.EXE","SETUP.EXE","ST5UNST.EXE",
+     "UNWISE.EXE","UNWISE32.EXE","WERFAULT.EXE","WINHLP32.EXE","WLRMDR.EXE","WUAPP.EXE"]
+        .iter().any(|exe|name.contains(exe))
+}
 pub fn order(a:Usage,b:Usage)->std::cmp::Ordering {
     b.rank.total_cmp(&a.rank).then_with(||b.timestamp.cmp(&a.timestamp))
 }
@@ -54,6 +64,8 @@ mod tests {
     #[test] fn identities_and_sort() {
         assert_eq!(rot13(&rot13("AbC!中文\\Start.lnk")),"AbC!中文\\Start.lnk");
         assert!(ignored_link("C:\\Test\\Read Me.lnk"));
+        assert!(ignored_executable(r"C:\Windows\System32\control.exe"));
+        assert!(!ignored_executable("calc.exe"));
         assert!(!ignored_link("C:\\Test\\Calculator.lnk"));
         assert!(order(Usage{rank:3.,timestamp:1},Usage{rank:2.,timestamp:5}).is_lt());
         assert!(order(Usage{rank:2.,timestamp:6},Usage{rank:2.,timestamp:5}).is_lt());

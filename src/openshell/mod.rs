@@ -22,3 +22,4 @@ pub mod skin;
 pub mod cascade;
 pub mod search_groups;
 pub mod skin_bitmap;
+pub mod diagnostics;

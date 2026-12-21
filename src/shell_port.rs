@@ -683,7 +683,7 @@ pub fn mark_new(nodes:&mut[Node],keys:&HashSet<String>){
     }
 }
 fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String>{
-    use ruststart::openshell::user_assist::{order,ignored_link,Usage};
+    use ruststart::openshell::user_assist::{order,ignored_link,ignored_executable,Usage};
     let base=r"Software\Microsoft\Windows\CurrentVersion\Explorer\UserAssist";
     let app=user_assist_records(&format!("{base}\\{{CEBFF5CD-ACE2-4F4F-9178-9926F41749EA}}\\Count"))?;
     let links=user_assist_records(&format!("{base}\\{{F4E57C4B-2036-45F0-A9AB-443BCFE33D9F}}\\Count"))?;
@@ -693,6 +693,8 @@ fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String
     for n in &catalog.search{
         if n.folder()||n.item.primary.is_desktop_app||n.item.primary.is_modern&&!settings.boolean("RecentMetroApps",true)||ignored_link(n.name()){continue;}
         if catalog.pinned.iter().any(|p|p.target().eq_ignore_ascii_case(n.target())||p.appid.as_ref().zip(n.appid.as_ref()).is_some_and(|(a,b)|a.eq_ignore_ascii_case(b))){continue;}
+        if !n.item.primary.is_modern && shortcut_target(Path::new(n.target()))
+            .is_some_and(|path|ignored_executable(&path.to_string_lossy())) {continue;}
         let link=links.get(&n.target().to_lowercase()).copied();
         let id=n.appid.as_ref().and_then(|id|app.get(&id.to_lowercase()).copied());
         let usage=match (link,id){

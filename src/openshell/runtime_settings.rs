@@ -18,6 +18,8 @@ pub struct RuntimeSettings {
     pub recent: RecentHistory,
     /// Local MFU suppression timestamps; never delete Windows UserAssist data.
     pub frequent_cleared_at:u64,
+    /// Opt-in diagnostic category mask, independent of Open-Shell registry.
+    pub log_categories:u32,
     pub frequent_hidden:BTreeMap<String,u64>,
     /// Original hash-based order lists, keyed by folder identity.
     pub order: BTreeMap<String,Vec<u32>>,

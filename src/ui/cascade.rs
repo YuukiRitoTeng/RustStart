@@ -316,7 +316,10 @@ impl Render for Popup{
                 if item.kind==ItemKind::Separator{column=column.child(div().h(px(1.)).my_1().bg(rgba(0xadc8cb55)));continue;}
                 if item.kind!=ItemKind::Command||!visible_command(item,&self.settings){continue;}
             }
-            let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&self.settings.item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
+            let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>match commands::resolve(i){
+                MenuAction::Power(p @ (PowerCommand::Shutdown|PowerCommand::Restart)) if shell_port::updates_available(&self.settings)=>power_action_label(&self.settings,p),
+                _=>navigation::display_label(&self.settings.item_label(i)),
+            },RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
             let action=action.clone();let over=expandable(&action,&self.settings);
             let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
             let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::MenuItem).aria_label(label.clone()).aria_selected(self.selected==Some(index)).flex().when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()

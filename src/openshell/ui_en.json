@@ -150,5 +150,7 @@
   "显示": "Show",
   "移除": "Remove",
   "添加菜单命令": "Add menu command",
-  "刷新菜单列表": "Refresh menu list"
+  "刷新菜单列表": "Refresh menu list",
+  "更新并关机": "Update and shut down",
+  "更新并重启": "Update and restart"
 }

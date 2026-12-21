@@ -115,7 +115,7 @@ commit `b2070640ffbe047791de25f83063fb62bbc7d22f`。MIT 许可与原始来源见
 - GPUI 的 Windows 原生接收事件现只提供文件路径，仍需可兼容的 Shell IDList/PIDL 虚拟对象接收及跨级拖放悬停、精确排序和取消回归；不要为此改 Explorer 或系统任务栏。
 - 原 SkinManager 中的选择态精灵、多层 pattern/emblem、Region、账户头像遮罩和相关效果未完全转成 GPUI 绘制；GDI FontSmoothing 与 GPUI 的字体栅格化不等价。
 - TouchHelper 的完整原生手势状态、惯性边界反馈及无障碍树与导航行为和 RTL 镜像仍有差异，皮肤与所有固定提示文字的全部原语言资源未迁移。
-- Windows Update 的待重启注册表检测只是原 CheckForUpdates 的现代 Windows 适配，不等同于完整 Windows 更新 API 枚举；源程序执行后单项快照 FadeOutItem 尚未移植。
+- 已接入原 CheckForUpdates 的 WUA SystemInformation、系统更新通知 API 及注册表回退、Win10/11 更新协调器原始 IID/ABI 和关机标志；真实有待安装更新的 Windows 桌面仍须验证。源程序执行后单项快照 FadeOutItem 尚未移植。
 - Windows 8/8.1 AeroGlass/Metro、旧原生开始屏幕级联及热角、原任务栏外观、原开始按钮皮肤、开始按钮右键替换均不执行。这是保留 Windows 11 原生任务栏及其他快捷键的范围边界。
 - 当前安装器只在可识别的 per-user 安装中启用自动更新。便携版本用正式 Release 页面手动升级；若仓库不公开，需要可访问的发行下载通道，不能在客户端嵌入 GitHub 私有 token。
 

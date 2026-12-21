@@ -69,6 +69,7 @@ fn flyout_option(name:&str)->bool{
 pub fn command_available(command:&str,settings:&RuntimeSettings)->bool{
     let flyout=match command{"lock"=>Some("ShowLockOption"),"sleep"=>Some("ShowSleepOption"),"hibernate"=>Some("ShowHibernateOption"),_=>None};
     if flyout.is_some_and(|name|!flyout_option(name)){return false;}
+    if matches!(command,"shutdown_noupdate"|"restart_noupdate")&&!updates_available(settings){return false;}
     match command{
         "run"=>!restricted(REST_NORUN),
         "logoff"=>!restricted(REST_STARTMENULOGOFF),
@@ -597,7 +598,48 @@ pub fn execute_command(command:&str)->Result<(),String>{
     else{let end=command.find(char::is_whitespace).unwrap_or(command.len());(&command[..end],command[end..].trim())};
     platform::launch_args(target,(!args.is_empty()).then_some(args),false)
 }
+static WINDOWS_UPDATES:std::sync::atomic::AtomicBool=std::sync::atomic::AtomicBool::new(false);
+pub fn updates_available(settings:&RuntimeSettings)->bool{
+    settings.boolean("CheckWinUpdates",true)&&(!remote_session()||settings.boolean("RemoteShutdown",false))&&WINDOWS_UPDATES.load(std::sync::atomic::Ordering::Acquire)
+}
+pub fn refresh_windows_update_status(){
+    WINDOWS_UPDATES.store(windows_update_pending(),std::sync::atomic::Ordering::Release);
+}
+/// MenuContainer::CheckForUpdates checks Windows Update Agent's read-only
+/// SystemInformation COM property, then the optional system notification API.
 fn windows_update_pending()->bool{
+    use windows::{core::{IUnknown,HRESULT,PCSTR},Win32::{System::{Com::IDispatch_Vtbl,LibraryLoader::*},Foundation::{HMODULE,FreeLibrary}}};
+    const CLASS:GUID=GUID::from_u128(0xc01b9ba0_bea7_41ba_b604_d0a36f469133);
+    const IID:GUID=GUID::from_u128(0xade87bf7_7b56_4275_8fab_b9b0e591844b);
+    #[repr(C)]struct SystemInfo{
+        base:IDispatch_Vtbl,
+        oem_link:usize,
+        reboot_required:unsafe extern "system" fn(*mut std::ffi::c_void,*mut i16)->HRESULT,
+    }
+    if let Ok(_apartment)=Apartment::new(){
+        let object:windows::core::Result<IUnknown>=unsafe{CoCreateInstance(&CLASS,None,CLSCTX_INPROC_SERVER|CLSCTX_LOCAL_SERVER)};
+        if let Ok(object)=object{
+            let mut raw=std::ptr::null_mut();
+            if unsafe{object.query(&IID,&mut raw)}.is_ok()&&!raw.is_null(){
+                let info=unsafe{IUnknown::from_raw(raw)};
+                // WUAPI.IDL: IDispatch, OemHardwareSupportLink, RebootRequired.
+                let vt=unsafe{&**(info.as_raw() as *const *const SystemInfo)};
+                let mut reboot=0i16;
+                if unsafe{(vt.reboot_required)(info.as_raw(),&mut reboot)}.is_ok()&&reboot!=0{return true;}
+            }
+        }
+    }
+    struct Library(HMODULE);
+    impl Drop for Library{fn drop(&mut self){let _=unsafe{FreeLibrary(self.0)};}}
+    if let Ok(handle)=unsafe{LoadLibraryExW(w!("wuaext.dll"),None,LOAD_LIBRARY_SEARCH_SYSTEM32)}{
+        let library=Library(handle);
+        if let Some(proc)=unsafe{GetProcAddress(library.0,PCSTR(b"GetAutoUpdateNotification\0".as_ptr()))}{
+            let api:unsafe extern "system" fn(u32,*mut u32,*mut u32,*mut u32)->HRESULT=unsafe{std::mem::transmute(proc)};
+            let(mut state,mut b,mut c)=(0,0,0);
+            if unsafe{api(0,&mut state,&mut b,&mut c)}.is_ok()&&matches!(state,1|2){return true;}
+        }
+    }
+    // Fallback for Windows builds without the above interfaces.
     use windows::Win32::System::Registry::{RegOpenKeyExW,RegCloseKey,HKEY_LOCAL_MACHINE,HKEY,KEY_READ};
     let mut key=HKEY::default();
     let result=unsafe{RegOpenKeyExW(HKEY_LOCAL_MACHINE,windows::core::w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\WindowsUpdate\\Auto Update\\RebootRequired"),Some(0),KEY_READ,&mut key)};
@@ -607,14 +649,17 @@ pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Op
     use ruststart::openshell::commands::PowerCommand::*;
     match power{
         Lock=>platform::Power::Lock.execute(),Sleep=>platform::Power::Sleep.execute(),
-        LogOff=>platform::Power::SignOut.execute(),Restart=>platform::Power::Restart.execute(),
-        Shutdown=>if settings.boolean("HybridShutdown",true)&&(!settings.boolean("CheckWinUpdates",true)||!windows_update_pending()){
+        LogOff=>platform::Power::SignOut.execute(),
+        Restart if updates_available(settings)=>shutdown_with_update_policy(true,true),
+        Restart=>platform::Power::Restart.execute(),
+        Shutdown if updates_available(settings)=>shutdown_with_update_policy(false,true),
+        Shutdown=>if settings.boolean("HybridShutdown",true)&&!updates_available(settings){
             let root=std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
             std::process::Command::new(PathBuf::from(root).join("System32/shutdown.exe")).args(["/s","/hybrid","/t","0"]).spawn().map(|_|()).map_err(|e|e.to_string())
         }else{platform::Power::Shutdown.execute()},Hibernate=>platform::hibernate(),
         SwitchUser|Disconnect=>result(unsafe{windows::Win32::System::RemoteDesktop::WTSDisconnectSession(None,u32::MAX,false)}),
-        RestartNoUpdate=>shutdown_without_updates(true),
-        ShutdownNoUpdate=>shutdown_without_updates(false),
+        RestartNoUpdate=>shutdown_with_update_policy(true,false),
+        ShutdownNoUpdate=>shutdown_with_update_policy(false,false),
         MonitorOff=>{
             use windows::Win32::{Foundation::{WPARAM,LPARAM},UI::WindowsAndMessaging::{DefWindowProcW,WM_SYSCOMMAND,SC_MONITORPOWER}};
             let owner=owner.ok_or("无法取得 RustStart 窗口")?;
@@ -1022,10 +1067,58 @@ pub fn native_context(target:&str)->Result<bool,String>{
     Ok(true)
 }
 
-fn shutdown_without_updates(restart:bool)->Result<(),String>{
+// MenuCommands.cpp's WindowsUpdateAdjustShutdownFlags: exact queried COM
+// interfaces and ABI slots; optional on Windows versions without this service.
+// This function is called only after the user confirms a shutdown/restart.
+fn adjust_shutdown_flags(flags:u32)->u32{
+    use windows::{core::{IUnknown,IUnknown_Vtbl,HRESULT},Win32::System::Registry::*};
+    const CLASS:GUID=GUID::from_u128(0xb91d5831_b1bd_4608_8198_d72e155020f7);
+    const ORCHESTRATOR:GUID=GUID::from_u128(0x07f3afac_7c8a_4ce7_a5e0_3d24ee8a77e0);
+    const MANAGER10:GUID=GUID::from_u128(0x833ee9a0_2999_432c_8ef2_87a8ec2d748d);
+    const MANAGER11:GUID=GUID::from_u128(0xb96ba95f_9479_4656_b7a1_6f3a69091910);
+    let mut enabled=0u32;let mut size=4u32;
+    let status=unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,w!("SOFTWARE\\Microsoft\\WindowsUpdate\\Orchestrator"),w!("EnhancedShutdownEnabled"),RRF_RT_REG_DWORD,None,Some((&mut enabled as *mut u32).cast()),Some(&mut size))};
+    if status!=windows::Win32::Foundation::ERROR_SUCCESS{return flags;}
+    type Raw=*mut std::ffi::c_void;
+    fn query(object:&IUnknown,iid:&GUID)->Option<IUnknown>{
+        let mut raw=std::ptr::null_mut();
+        if unsafe{object.query(iid,&mut raw)}.is_ok()&&!raw.is_null(){Some(unsafe{IUnknown::from_raw(raw)})}else{None}
+    }
+    #[repr(C)]struct Orchestrator{
+        base:IUnknown_Vtbl,
+        before:[usize;3],
+        create_manager:unsafe extern "system" fn(Raw,*mut Raw)->HRESULT,
+    }
+    let Ok(_apartment)=Apartment::new()else{return flags;};
+    let object:windows::core::Result<IUnknown>=unsafe{CoCreateInstance(&CLASS,None,CLSCTX_LOCAL_SERVER)};
+    let Ok(object)=object else{return flags;};
+    let Some(orchestrator)=query(&object,&ORCHESTRATOR)else{return flags;};
+    let vt=unsafe{&**(orchestrator.as_raw()as*const*const Orchestrator)};
+    let mut raw=std::ptr::null_mut();
+    if unsafe{(vt.create_manager)(orchestrator.as_raw(),&mut raw)}.is_err()||raw.is_null(){return flags;}
+    let manager=unsafe{IUnknown::from_raw(raw)};
+    for (iid,slot) in [(MANAGER10,33usize),(MANAGER11,34usize)]{
+        if let Some(manager)=query(&manager,&iid){
+            let vtable=unsafe{*(manager.as_raw()as*const*const usize)};
+            let function:unsafe extern "system" fn(Raw,u32,*mut u32)->HRESULT=unsafe{std::mem::transmute(*vtable.add(slot))};
+            let mut adjusted=flags;
+            if unsafe{function(manager.as_raw(),flags,&mut adjusted)}.is_ok(){return adjusted;}
+            break;
+        }
+    }
+    flags
+}
+fn shutdown_request_flags(restart:bool,install_updates:bool)->windows::Win32::System::Shutdown::SHUTDOWN_FLAGS{
+    use windows::Win32::System::Shutdown::*;
+    let mut flags=if restart{SHUTDOWN_RESTART}else{SHUTDOWN_POWEROFF};
+    if install_updates{flags|=SHUTDOWN_INSTALL_UPDATES;}
+    flags
+}
+fn shutdown_with_update_policy(restart:bool,install_updates:bool)->Result<(),String>{
     use windows::Win32::{Foundation::{CloseHandle,GetLastError,HANDLE,LUID,ERROR_NOT_ALL_ASSIGNED},Security::*,System::{Shutdown::*,Threading::{GetCurrentProcess,OpenProcessToken}}};
     // Request the existing token privilege only for this explicit action;
-    // no forced closure of other applications and no INSTALL_UPDATES flag.
+    // Do not request forced closure of other applications; install updates
+    // only when selected, then let the update coordinator adjust the flags.
     struct Token(HANDLE);
     impl Drop for Token{fn drop(&mut self){let _=unsafe{CloseHandle(self.0)};}}
     let mut handle=HANDLE::default();
@@ -1037,7 +1130,7 @@ fn shutdown_without_updates(restart:bool)->Result<(),String>{
     let mut previous=TOKEN_PRIVILEGES::default();let mut size=0;
     result(unsafe{AdjustTokenPrivileges(token.0,false,Some(&enable),std::mem::size_of::<TOKEN_PRIVILEGES>()as u32,Some(&mut previous),Some(&mut size))})?;
     if unsafe{GetLastError()}==ERROR_NOT_ALL_ASSIGNED{return Err("系统策略未授予关机权限".into());}
-    let flags=if restart{SHUTDOWN_RESTART}else{SHUTDOWN_POWEROFF};
+    let flags=SHUTDOWN_FLAGS(adjust_shutdown_flags(shutdown_request_flags(restart,install_updates).0));
     let code=unsafe{InitiateShutdownW(None,None,0,flags,SHTDN_REASON_MAJOR_APPLICATION|SHTDN_REASON_FLAG_PLANNED)};
     let _=unsafe{AdjustTokenPrivileges(token.0,false,Some(&previous),0,None,None)};
     if code==0{Ok(())}else{Err(format!("Windows 拒绝关机操作（{code}）"))}
@@ -1064,6 +1157,14 @@ mod tests {
         let actual=PathBuf::from(display(&item,SIGDN_FILESYSPATH).unwrap());
         assert_eq!(actual.canonicalize().unwrap(),root.canonicalize().unwrap());
         assert!(search_scope(&[]).is_err());
+    }
+    #[test]
+    fn update_shutdown_actions_have_distinct_flags_without_executing_power(){
+        use windows::Win32::System::Shutdown::*;
+        assert_eq!(shutdown_request_flags(false,false),SHUTDOWN_POWEROFF);
+        assert_eq!(shutdown_request_flags(true,false),SHUTDOWN_RESTART);
+        assert_eq!(shutdown_request_flags(false,true),SHUTDOWN_POWEROFF|SHUTDOWN_INSTALL_UPDATES);
+        assert_eq!(shutdown_request_flags(true,true),SHUTDOWN_RESTART|SHUTDOWN_INSTALL_UPDATES);
     }
     #[test]
     fn autocomplete_reuses_completed_folder_until_reset(){

@@ -97,6 +97,7 @@ struct Menu {
     update_status:Option<String>,
     update_available:Option<ruststart::openshell::update::Available>,
     update_checking:bool,
+    windows_updates_checking:bool,
     hook:Option<HookSession>,
     initial_action:Option<InstanceAction>,
     _watch:Option<crate::catalog_watch::Watch>,
@@ -129,6 +130,13 @@ fn power_label(p:PowerCommand)->&'static str{
     match p{Lock=>"锁定",Sleep=>"睡眠",Hibernate=>"休眠",LogOff=>"注销",Restart=>"重启",Shutdown=>"关机",
         RestartNoUpdate=>"重启（不安装更新）",ShutdownNoUpdate=>"关机（不安装更新）",SwitchUser=>"切换用户",Disconnect=>"断开连接",MonitorOff=>"关闭显示器",ShutdownDialog=>"关机选项"}
 }
+fn power_action_label(settings:&RuntimeSettings,power:PowerCommand)->String{
+    let label=if shell_port::updates_available(settings){match power{
+        PowerCommand::Shutdown=>"更新并关机",PowerCommand::Restart=>"更新并重启",_=>power_label(power)
+    }}else{power_label(power)};
+    settings.ui_text(label)
+}
+
 
 impl Menu{
     fn new(window:&mut Window,cx:&mut Context<Self>,replace:bool,initial_action:Option<InstanceAction>)->Self{
@@ -171,8 +179,8 @@ impl Menu{
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),scroll_epoch:0,rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),icon_queue:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),autocomplete_preview:None,
-            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
-        this.restart_watch(cx);this.refresh(cx);
+            folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,windows_updates_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
+        this.restart_watch(cx);this.refresh(cx);this.check_windows_updates(cx);
         if this.settings.boolean("Update",true){this.check_updates(false,cx);}
         if this.settings.integer("SearchBox",1)==1&&this.settings.boolean("SearchSelect",true){this.search.update(cx,|state,cx|state.focus(window,cx));}else{this.menu_focus.focus(window,cx);}
         this
@@ -227,7 +235,7 @@ impl Menu{
                         self.hover_tip=None;
                         crate::menu_sound::play(&self.settings,"SoundMain");
                         diagnostics::event(self.settings.log_categories,diagnostics::OPEN,"open",1);
-                        self.update_theme();
+                        self.update_theme();self.check_windows_updates(cx);
                         self.page=if self.settings.style()==MenuStyle::Win7&&self.settings.integer("ProgramsStyle",1)==1&&self.settings.boolean("OpenPrograms",false){Page::Programs}else{Page::Home};self.navigation.clear();self.tree_children.clear();self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;
                         self.search.update(cx,|state,cx|{state.set_value("",window,cx);});
                         if self.settings.integer("SearchBox",1)==1&&self.settings.boolean("SearchSelect",true){self.search.update(cx,|state,cx|state.focus(window,cx));}else{self.menu_focus.focus(window,cx);}
@@ -317,6 +325,14 @@ impl Menu{
     }
     fn persist(&mut self){
         if self.save_allowed{if let Err(e)=runtime_settings::save(&self.settings){self.error=Some(e.to_string());}}
+    }
+    fn check_windows_updates(&mut self,cx:&mut Context<Self>){
+        if self.windows_updates_checking||!self.settings.boolean("CheckWinUpdates",true){return;}
+        self.windows_updates_checking=true;
+        let task=cx.background_spawn(async{shell_port::refresh_windows_update_status();});
+        cx.spawn(async move|this,cx|{
+            task.await;let _=this.update(cx,|this,cx|{this.windows_updates_checking=false;cx.notify();});
+        }).detach();
     }
     fn refresh(&mut self,cx:&mut Context<Self>){
         // Each request has a generation; an older result never overwrites a newer configuration.
@@ -1118,7 +1134,7 @@ impl Menu{
             if let Some(power)=self.primary_power(){
                 let arrow=item.clone();let primary_id=format!("{id}-primary");let arrow_id=format!("{id}-arrow");
                 return div().id(SharedString::from(id)).track_focus(&focus).anchor_scroll(Some(anchor)).flex().gap_1().items_center()
-                    .child(div().flex_1().child(control(primary_id,power_label(power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
+                    .child(div().flex_1().child(control(primary_id,power_action_label(&self.settings,power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
                     .child(control(arrow_id,"›",false,cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(arrow.clone()),window,cx))))
                     .into_any_element();
             }
@@ -1132,6 +1148,7 @@ impl Menu{
         match self.settings.set(key,value){Ok(())=>{
             if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"|"Language"|"ReportSkinErrors"){self.update_theme();}
             if key=="PinnedItemsPath"{self.restart_watch(cx);}
+            if matches!(key,"CheckWinUpdates"|"RemoteShutdown"){self.check_windows_updates(cx);}
             if matches!(key,"DelayIcons"|"PreCacheIcons"|"InvertMetroIcons"){self.icon_queue.reset();}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
@@ -1903,7 +1920,7 @@ impl Render for Menu {
         }
         if let Some(power)=self.confirmation{
             shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()
-                .child(format!("确认{}？",power_label(power))).child(div().flex().gap_2()
+                .child(format!("确认{}？",power_action_label(&self.settings,power))).child(div().flex().gap_2()
                     .child(control("cancel-power",self.settings.ui_text("取消"),false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
                     .child(control("confirm-power",self.settings.ui_text("确认"),true,cx.listener(move|this,_,window,cx|{
                         this.confirmation=None;
@@ -1933,7 +1950,7 @@ impl Render for Menu {
                 .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings",self.settings.ui_text("设置"),false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
                 .when_some(layout.items.iter().find(|i|i.is_command("shutdown_box")&&layout.style==MenuStyle::Win7&&shell_port::command_available("shutdown_box",&self.settings)).cloned(),|row,item|{
                     let primary=self.primary_power();
-                    row.when_some(primary,|row,power|row.child(control("footer-power-primary",power_label(power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
+                    row.when_some(primary,|row,power|row.child(control("footer-power-primary",power_action_label(&self.settings,power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
                         .when(!item.children.is_empty()||primary.is_none(),|row|row.child(control("footer-power-menu",if primary.is_some(){"›"}else{"电源"},false,cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx)))))
                 })
                 .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit",self.settings.ui_text("退出"),false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();}))))))

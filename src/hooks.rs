@@ -72,7 +72,7 @@ fn trigger_config(settings:&RuntimeSettings)->u32{
     })
 }
 struct Captured{hit:StartHit,trigger:Trigger,mode:u32}
-struct Shared { active: AtomicBool, stopping: AtomicBool, triggers:AtomicU32, hotkeys:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hits: Mutex<Vec<StartHit>> }
+struct Shared { active: AtomicBool, stopping: AtomicBool, accessibility:AtomicBool, triggers:AtomicU32, hotkeys:AtomicU32, hover_delay:AtomicU32, thread_id: AtomicU32, menu: usize, popups:Arc<Mutex<Vec<usize>>>, hits: Mutex<Vec<StartHit>> }
 impl Shared{fn mode(&self,trigger:Trigger)->u32{(self.triggers.load(Ordering::Acquire)>>(trigger as u32*3))&7}}
 struct State { shared: Arc<Shared>, events: Sender<HookEvent>, key: WinTap, captured: Option<Captured> }
 fn send_trigger(state:&State,trigger:Trigger,mode:u32,anchor:Option<(i32,i32)>){
@@ -91,7 +91,7 @@ impl HookSession {
             return Err("已有 RustStart 接管进程；本窗口仅预览".into());
         }
         let (tx, rx) = async_channel::unbounded();
-        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), triggers:AtomicU32::new(trigger_config(settings)), hotkeys:AtomicU32::new(hotkey_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hits: Mutex::new(Vec::new()) });
+        let shared = Arc::new(Shared { active: AtomicBool::new(false), stopping: AtomicBool::new(false), accessibility:AtomicBool::new(settings.boolean("EnableAccessibility",true)), triggers:AtomicU32::new(trigger_config(settings)), hotkeys:AtomicU32::new(hotkey_config(settings)), hover_delay:AtomicU32::new(settings.integer("StartHoverDelay",1000).clamp(100,10000)as u32), thread_id: AtomicU32::new(0), menu: menu.0 as usize, popups:Arc::new(Mutex::new(Vec::new())), hits: Mutex::new(Vec::new()) });
         let hook_shared = shared.clone(); let hook_tx = tx.clone();
         if let Err(e) = thread::Builder::new().name("ruststart-input".into()).spawn(move || hook_worker(hook_shared, hook_tx)) {
             let _ = unsafe { CloseHandle(mutex) };
@@ -104,6 +104,7 @@ impl HookSession {
         Ok((Self { shared, mutex }, rx))
     }
     pub fn configure(&self,settings:&RuntimeSettings) {
+        self.shared.accessibility.store(settings.boolean("EnableAccessibility",true),Ordering::Release);
         self.shared.triggers.store(trigger_config(settings),Ordering::Release);
         let next=hotkey_config(settings);
         if self.shared.hotkeys.swap(next,Ordering::AcqRel)!=next{
@@ -119,7 +120,7 @@ impl HookSession {
         if let Ok(popups)=self.shared.popups.lock(){
             for handle in popups.iter(){unsafe{let _=ShowWindow(HWND(*handle as *mut _),SW_HIDE);}}
         }
-        if unsafe{IsWindowVisible(self.hwnd())}.as_bool(){popup_event(self.hwnd(),false);}
+        if self.shared.accessibility.load(Ordering::Acquire)&&unsafe{IsWindowVisible(self.hwnd())}.as_bool(){popup_event(self.hwnd(),false);}
         unsafe { let _ = ShowWindow(self.hwnd(), SW_HIDE); }
     }
 }
@@ -472,9 +473,9 @@ pub fn popup_event(hwnd:HWND,open:bool){
     }
 }
 /// Operates only on the RustStart HWND, never on any taskbar window.
-pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
+pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,accessibility:bool) -> bool {
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return false; }
-    if unsafe { IsWindowVisible(hwnd) }.as_bool() { popup_event(hwnd,false);unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
+    if unsafe { IsWindowVisible(hwnd) }.as_bool() { if accessibility{popup_event(hwnd,false);}unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
     let monitor = match anchor { Some((x,y)) => unsafe { MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONEAREST) }, None => unsafe { MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTONEAREST) } };
     let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
     if unsafe { GetMonitorInfoW(monitor,&mut info) }.as_bool() {
@@ -485,7 +486,7 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>) -> bool {
         }
     }
     unsafe { let _ = ShowWindow(hwnd, SW_SHOW); }
-    popup_event(hwnd,true);
+    if accessibility{popup_event(hwnd,true);}
     true
 }
 

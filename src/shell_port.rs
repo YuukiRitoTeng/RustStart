@@ -621,10 +621,46 @@ pub fn search_uri(query:&str)->String{
     }
     uri
 }
-pub fn indexed_search(query:String,contents:bool,cancel:std::sync::Arc<std::sync::atomic::AtomicU64>,request:u64)->Result<Vec<Entry>,String>{
+pub fn internet_search(query:&str)->Result<(),String>{
+    use std::process::Command;
+    use windows::core::HRESULT;
+    #[link(name="shlwapi")]
+    unsafe extern "system"{fn AssocQueryStringW(flags:u32,kind:u32,assoc:*const u16,extra:*const u16,out:*mut u16,length:*mut u32)->HRESULT;}
+    let query=query.trim();
+    if query.is_empty()||query.contains('\0'){return Err("搜索关键词为空或无效".into());}
+    let mut path=vec![0u16;32768];let mut len=path.len()as u32;
+    // ASSOCSTR_EXECUTABLE and current user's http/open association.
+    result(unsafe{AssocQueryStringW(0,2,wide("http").as_ptr(),wide("open").as_ptr(),path.as_mut_ptr(),&mut len)}.ok())?;
+    let end=path.iter().position(|c|*c==0).unwrap_or(path.len());
+    let app=String::from_utf16(&path[..end]).map_err(|e|e.to_string())?;
+    if !Path::new(&app).is_absolute(){return Err("找不到默认浏览器的可执行文件".into());}
+    // Use Windows' argument quoting instead of concatenating a command line.
+    Command::new(app).arg(format!("? {query}")).spawn().map(|_|()).map_err(|e|e.to_string())
+}
+pub fn indexed_search(query:String,contents:bool,scopes:Vec<ruststart::openshell::search_groups::Scope>,cancel:std::sync::Arc<std::sync::atomic::AtomicU64>,request:u64)->Result<Vec<Entry>,String>{
     use std::sync::atomic::Ordering;
     let _apartment=Apartment::new()?;
-    let folder=structured_search_folder(&query,contents)?;
+    let mut seen=HashSet::new();
+    let mut all=Vec::new();
+    let mut failure=None;
+    let mut succeeded=false;
+    // SearchManager queries separate library scopes rather than letting a
+    // global top-N result set starve a category. Preserve the global query too.
+    for roots in scopes.iter().take(32).map(|s|s.roots.as_slice()).chain(std::iter::once(&[][..])){
+        if cancel.load(Ordering::Acquire)!=request{break;}
+        match structured_search_folder(&query,contents,roots).and_then(|folder|enumerate_search(&folder,&cancel,request)){
+            Ok(entries)=>{
+                succeeded=true;
+                all.extend(entries.into_iter().filter(|e|seen.insert(e.target.to_lowercase())));
+            }
+            Err(e)=>{failure=Some(e);}
+        }
+    }
+    if !succeeded&&cancel.load(Ordering::Acquire)==request{if let Some(e)=failure{return Err(e);}}
+    Ok(all)
+}
+fn enumerate_search(folder:&IShellItem,cancel:&std::sync::atomic::AtomicU64,request:u64)->Result<Vec<Entry>,String>{
+    use std::sync::atomic::Ordering;
     let e:IEnumShellItems=result(unsafe{folder.BindToHandler(None,&BHID_EnumItems)})?;
     let mut out=Vec::new();
     while out.len()<80 && cancel.load(Ordering::Acquire)==request{
@@ -788,7 +824,7 @@ fn frequent(catalog:&Catalog,settings:&RuntimeSettings)->Result<Vec<Node>,String
     }).take(settings.integer("MaxRecentPrograms",10).unsigned_abs().min(40)as usize).collect())
 }
 
-fn structured_search_folder(query:&str,contents:bool)->Result<IShellItem,String>{
+fn structured_search_folder(query:&str,contents:bool,roots:&[String])->Result<IShellItem,String>{
     use windows::Win32::{Globalization::GetUserDefaultUILanguage,System::Search::{IQueryParserManager,IQueryParser,ICondition,QueryParserManager}};
     let manager:IQueryParserManager=result(unsafe{CoCreateInstance(&QueryParserManager,None,CLSCTX_INPROC_SERVER)})?;
     let language=unsafe{GetUserDefaultUILanguage()};
@@ -803,9 +839,26 @@ fn structured_search_folder(query:&str,contents:bool)->Result<IShellItem,String>
     let clsid=GUID::from_u128(0x14010e02_bbbd_41f0_88e3_eda371216584);
     let factory:ISearchFolderItemFactory=result(unsafe{CoCreateInstance(&clsid,None,CLSCTX_INPROC_SERVER)})?;
     result(unsafe{factory.SetCondition(&condition)})?;
-    // SDK default scope is the current profile. Full SystemIndex SQL and
-    // alternate scopes from the original SearchManager remain to be ported.
+    if !roots.is_empty(){
+        let scope=search_scope(roots)?;
+        result(unsafe{factory.SetScope(&scope)})?;
+    }
+    // Unscoped query retains the Shell's default current-profile scope.
     result(unsafe{factory.GetShellItem()})
+}
+fn search_scope(roots:&[String])->Result<IShellItemArray,String>{
+        use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+        struct Pidls(Vec<*const ITEMIDLIST>);
+        impl Drop for Pidls {fn drop(&mut self){for id in &self.0{unsafe{CoTaskMemFree(Some((*id).cast_mut().cast()))};}}}
+        let mut ids=Pidls(Vec::new());
+        for path in roots.iter().take(64){
+            let Ok(item)=parse(path)else{continue;};
+            if let Ok(id)=unsafe{SHGetIDListFromObject(&item)}{
+                ids.0.push(id.cast_const());
+            }
+        }
+        if ids.0.is_empty(){return Err("Windows Search 库的搜索范围为空".into());}
+        result(unsafe{SHCreateShellItemArrayFromIDLists(&ids.0)})
 }
 pub fn properties(target:&str)->Result<(),String>{
     let _apartment=Apartment::new()?;
@@ -921,6 +974,17 @@ mod tests {
         let target=display(&folder,SIGDN_DESKTOPABSOLUTEPARSING).unwrap();
         assert!(!target.trim().is_empty());
         assert!(parse(&target).is_ok());
+    }
+    #[test]
+    fn library_search_scope_preserves_real_directory_identity(){
+        let _apartment=Apartment::new().unwrap();
+        let root=std::env::temp_dir();
+        let scope=search_scope(&[root.to_string_lossy().into_owned()]).unwrap();
+        assert_eq!(unsafe{scope.GetCount()}.unwrap(),1);
+        let item=unsafe{scope.GetItemAt(0)}.unwrap();
+        let actual=PathBuf::from(display(&item,SIGDN_FILESYSPATH).unwrap());
+        assert_eq!(actual.canonicalize().unwrap(),root.canonicalize().unwrap());
+        assert!(search_scope(&[]).is_err());
     }
     #[test]
     fn dropped_file_copy_and_link_keep_the_source(){

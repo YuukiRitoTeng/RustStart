@@ -65,17 +65,17 @@ fn row_columns(rows:&[RowAction])->Vec<usize>{
 enum Event { Activate(RowAction), Hover(RowAction), Context(Node,bool), Drop(PendingDrop), SaveOrder(String,Vec<u32>), Close }
 pub(super) struct PopupRecord { key:String, handle:AnyWindowHandle, parent:AnyWindowHandle, left:bool,policy:cascade::Policy }
 type Registry=Arc<Mutex<Vec<usize>>>;
-struct Registration { registry:Registry, hwnd:usize }
+struct Registration { registry:Registry, hwnd:usize, accessibility:bool }
 impl Registration{
-    fn new(registry:Option<Registry>,window:&Window)->Option<Self>{
+    fn new(registry:Option<Registry>,window:&Window,accessibility:bool)->Option<Self>{
         let registry=registry?;let hwnd=hwnd(window)?.0 as usize;
         registry.lock().ok()?.push(hwnd);
-        hooks::popup_event(HWND(hwnd as *mut _),true);
-        Some(Self{registry,hwnd})
+        if accessibility{hooks::popup_event(HWND(hwnd as *mut _),true);}
+        Some(Self{registry,hwnd,accessibility})
     }
 }
 impl Drop for Registration{
-    fn drop(&mut self){hooks::popup_event(HWND(self.hwnd as *mut _),false);if let Ok(mut windows)=self.registry.lock(){windows.retain(|h|*h!=self.hwnd);}}
+    fn drop(&mut self){if self.accessibility{hooks::popup_event(HWND(self.hwnd as *mut _),false);}if let Ok(mut windows)=self.registry.lock(){windows.retain(|h|*h!=self.hwnd);}}
 }
 
 struct Popup {
@@ -136,6 +136,7 @@ fn apply_policy(rows:&mut Vec<RowAction>,policy:cascade::Policy,settings:&Runtim
 impl Popup{
     fn new(root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,mut spec:Spec,settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,registry:Option<Registry>,window:&mut Window,cx:&mut Context<Self>)->Self{
         let focus=cx.focus_handle();focus.focus(window,cx);
+        let accessibility=settings.boolean("EnableAccessibility",true);
         let loading=spec.folder.is_some();
         let policy=spec.policy;
         if let Some((roots,items,first))=spec.folder{
@@ -161,7 +162,7 @@ impl Popup{
             }).detach();
         }else{apply_policy(&mut spec.rows,policy,&settings,None);}
         Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
-            anchors:HashMap::new(),selected:None,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window)}
+            anchors:HashMap::new(),selected:None,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window,accessibility)}
     }
     fn emit(&self,event:Event,window:&Window,cx:&mut Context<Self>){
         let anchor=Anchor::capture(window,cx);

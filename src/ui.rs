@@ -199,7 +199,7 @@ impl Menu{
             HookEvent::Toggle(anchor)=>{
                 self.close_popups_from(0,cx);
                 if let Some(h)=self.hook.as_ref().filter(|h|h.active()){
-                    if hooks::toggle_own_window(h.hwnd(),anchor){
+                    if hooks::toggle_own_window(h.hwnd(),anchor,self.settings.boolean("EnableAccessibility",true)){
                         crate::menu_sound::play(&self.settings,"SoundMain");
                         diagnostics::event(self.settings.log_categories,diagnostics::OPEN,"open",1);
                         self.update_theme();
@@ -318,11 +318,12 @@ impl Menu{
         self.searching=true;
         let cancel=self.search_ticket.clone();
         let contents=self.settings.boolean("SearchContents",false);
+        let scopes=if self.settings.boolean("SearchCategories",true){self.catalog.search_scopes.clone()}else{Vec::new()};
         let task=cx.background_spawn(async move{
             std::thread::sleep(std::time::Duration::from_millis(180));
             if cancel.load(Ordering::Acquire)!=ticket {return (Vec::new(),Ok(Vec::new()));}
             let paths=if path{shell_port::path_search(query.trim(),subword,&cancel,ticket)}else{Vec::new()};
-            let indexed=if files{shell_port::indexed_search(query,contents,cancel,ticket)}else{Ok(Vec::new())};
+            let indexed=if files{shell_port::indexed_search(query,contents,scopes,cancel,ticket)}else{Ok(Vec::new())};
             (paths,indexed)
         });
         cx.spawn(async move|this,cx|{
@@ -404,6 +405,23 @@ impl Menu{
     fn back(&mut self,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
         self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
+    }
+    fn run_custom(&mut self,command:&str,cx:&mut Context<Self>){
+        if command.trim().is_empty(){return;}
+        self.close_popups_from(0,cx);
+        match shell_port::execute_command(command){
+            Ok(())=>{self.error=None;if let Some(h)=&self.hook{h.dismiss();}},
+            Err(e)=>self.error=Some(e),
+        }
+        cx.notify();
+    }
+    fn internet_search(&mut self,query:&str,cx:&mut Context<Self>){
+        self.close_popups_from(0,cx);
+        match shell_port::internet_search(query){
+            Ok(())=>{self.error=None;if let Some(h)=&self.hook{h.dismiss();}},
+            Err(e)=>self.error=Some(e),
+        }
+        cx.notify();
     }
     fn launch(&mut self,target:&str,args:Option<&str>,admin:bool,cx:&mut Context<Self>){
         self.launch_with_tracking(target,args,admin,true,cx);
@@ -518,7 +536,12 @@ impl Menu{
             MenuAction::Apps=>self.navigate(Page::Apps,cx),
             MenuAction::RecentPrograms=>self.navigate(Page::Recent,cx),
             MenuAction::Settings=>self.navigate(Page::Settings,cx),
-            MenuAction::Search=>{self.search.update(cx,|state,cx|state.focus(window,cx));},
+            MenuAction::Search=>{
+                if item.is_command("search_files")&&self.settings.style()!=MenuStyle::Win7{
+                    let cmd=self.settings.text("SearchFilesCommand").filter(|s|!s.trim().is_empty()).unwrap_or_else(||"search-ms:".into());
+                    self.run_custom(&cmd,cx);
+                }else{self.search.update(cx,|state,cx|state.focus(window,cx));}
+            },
             MenuAction::Submenu=>self.navigate(Page::Commands(label,item.children),cx),
             MenuAction::Power(PowerCommand::ShutdownDialog)=>self.request_power(PowerCommand::ShutdownDialog,window,cx),
             MenuAction::Folder(names)=>{
@@ -1021,7 +1044,7 @@ impl Menu{
         }
         panel=panel.child(div().text_lg().child("外观"));
         let (skin,variation,options)=crate::skin_port::keys(self.settings.style());
-        for (key,label) in [(skin,"皮肤文件"),(variation,"皮肤变体"),("MenuUsername","显示用户名")]{
+        for (key,label) in [(skin,"皮肤文件"),(variation,"皮肤变体"),("MenuUsername","显示用户名"),("UserNameCommand","用户名点击命令"),("UserPictureCommand","头像点击命令")]{
             let value=self.settings.text(key).unwrap_or_default();
             panel=panel.child(div().flex().gap_2().items_center().justify_between().child(div().flex_1().overflow_hidden().child(format!("{label}：{value}")))
                 .child(control(format!("edit-{key}"),"编辑",false,cx.listener(move|this,_,window,cx|{
@@ -1068,6 +1091,12 @@ impl Menu{
                 this.navigate(Page::EditSetting("SearchHintText".into(),"搜索提示".into(),input),cx);
             })))));
         if self.settings.style()!=MenuStyle::Win7{
+            panel=panel.child(control("search-files-command","编辑搜索文件命令",false,cx.listener(|this,_,window,cx|{
+                let value=this.settings.text("SearchFilesCommand").unwrap_or_default();
+                let input=cx.new(|cx|InputState::new(window,cx));
+                input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
+                this.navigate(Page::EditSetting("SearchFilesCommand".into(),"搜索文件命令".into(),input),cx);
+            })));
             for (key,label,default) in [("SearchResults","每类初始结果数",5),("SearchResultsMax","展开类别结果数",20)]{
                 let value=self.settings.integer(key,default).clamp(0,100);
                 panel=panel.child(div().flex().items_center().justify_between().child(label).child(div().flex().items_center().gap_2()
@@ -1104,7 +1133,7 @@ impl Menu{
                     this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
                 }))));
         }
-        for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
+        for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("EnableAccessibility","菜单无障碍事件通知"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchInternet","显示互联网搜索入口"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
             let mut row=div().w_full().flex().items_center().justify_between().child(label);
@@ -1242,6 +1271,11 @@ impl Render for Menu {
             if let Some(warning)=&self.search_warning{list=list.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
             if self.settings.boolean("SearchFiles",true)&&self.settings.boolean("MoreResults",true){
                 let query=query.clone();list=list.child(control("full-search","在 Windows 搜索中查看全部结果",false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
+            }
+            if !self.searching&&self.settings.boolean("SearchInternet",true){
+                let query=query.clone();
+                let label=self.settings.translations.find("Menu.SearchInternet").unwrap_or("搜索互联网").to_owned();
+                list=list.child(control("internet-search",label,false,cx.listener(move|this,_,_,cx|this.internet_search(&query,cx))));
             }
             if empty&&!self.searching {list=list.child("没有匹配的应用或文件");}
             body=body.child(list);
@@ -1544,7 +1578,9 @@ impl Render for Menu {
         if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
         let user=self.settings.text("MenuUsername").filter(|n|!n.trim().is_empty()&&self.settings.style()!=MenuStyle::Win7).unwrap_or_else(||std::env::var("USERNAME").unwrap_or_else(|_|"当前用户".into()));
         shell.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().items_center().justify_between()
-            .child(div().flex().items_center().gap_2().child(div().size(px(32.)).rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(user.chars().next().unwrap_or('?').to_string())).child(user))
+            .child(div().flex().items_center().gap_2().child(div().id("user-picture-command").size(px(32.)).role(Role::Button).aria_label("账户头像").cursor_pointer().rounded_full().bg(rgba(0x52727b99)).flex().items_center().justify_center().child(user.chars().next().unwrap_or('?').to_string())
+                .on_click(cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserPictureCommand").unwrap_or_default();this.run_custom(&cmd,cx);})))
+                .child(control("user-name-command",user,false,cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserNameCommand").unwrap_or_default();this.run_custom(&cmd,cx);}))))
             .child(div().flex().gap_2()
                 .child(control("native-start","系统菜单",false,cx.listener(|this,_,_,cx|{
                     this.close_popups_from(0,cx);if let Some(h)=&this.hook{h.dismiss();}

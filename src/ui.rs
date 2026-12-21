@@ -68,8 +68,11 @@ struct Menu {
     tree_ticket:u64,
     tree_children:HashMap<String,(u64,Option<Vec<Node>>)>,
     context:Option<(Node,bool)>,
+    context_expanded:Option<String>,
     jump_context:Option<JumpEntry>,
     pending_drop:Option<PendingDrop>,
+    native_dragging:bool,
+    native_drag_generation:u64,
     confirmation:Option<PowerCommand>,
     indexed:Vec<Entry>,
     path_results:Vec<Entry>,
@@ -151,7 +154,7 @@ impl Menu{
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
-            context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
+            context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
         if this.settings.boolean("Update",true){this.check_updates(false,cx);}
@@ -639,17 +642,34 @@ impl Menu{
         }else{self.navigate(Page::Recycle(node),cx);}
     }
     fn native_drag_out(&mut self,target:String,cx:&mut Context<Self>){
-        self.context=None;
+        if self.native_dragging||!hooks::left_button_down(){return;}
+        self.context=None;self.native_dragging=true;self.native_drag_generation=self.native_drag_generation.wrapping_add(1);let ticket=self.native_drag_generation;
+        let delay=Duration::from_millis(self.settings.integer("DragHideDelay",4000).clamp(0,30000) as u64);
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|this,cx|{
+            let mut outside_since=Instant::now();
+            loop{
+                executor.timer(Duration::from_millis(100)).await;
+                let outside=hooks::cursor_outside_owned_menu();if !outside{outside_since=Instant::now();}
+                let expired=outside&&outside_since.elapsed()>=delay;
+                let keep=this.update(cx,|this,cx|{
+                    if !this.native_dragging||this.native_drag_generation!=ticket{return false;}
+                    if expired{this.close_popups_from(0,cx);if let Some(h)=&this.hook{h.dismiss();}return false;}
+                    true
+                }).unwrap_or(false);
+                if !keep{return;}
+            }
+        }).detach();
         let (tx,rx)=async_channel::bounded(1);
         match std::thread::Builder::new().name("ruststart-ole-drag".into()).spawn(move||{
             let _=tx.send_blocking(shell_port::native_drag_out(&target));
         }){
             Ok(_)=>{cx.spawn(async move|this,cx|{
                 if let Ok(result)=rx.recv().await{
-                    let _=this.update(cx,|this,cx|{if let Err(e)=result{this.error=Some(e);}cx.notify();});
+                    let _=this.update(cx,|this,cx|{this.native_dragging=false;if let Err(e)=result{this.error=Some(e);}cx.notify();});
                 }
             }).detach();}
-            Err(e)=>self.error=Some(e.to_string())
+            Err(e)=>{self.native_dragging=false;self.error=Some(e.to_string());}
         }
         cx.notify();
     }
@@ -968,10 +988,16 @@ impl Menu{
         }
         if node.item.is_new && self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
         if self.settings.boolean("EnableContextMenu",true)&&!node.item.is_apps_folder{
-            row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.close_popups_from(0,cx);this.context=Some((ctx_node.clone(),pinned));cx.notify();}));
+            row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.close_popups_from(0,cx);this.context=Some((ctx_node.clone(),pinned));this.context_expanded=None;cx.notify();}));
         }
         if self.settings.boolean("EnableDragDrop",true)&&!node.item.is_apps_folder{
-            let drag=DragItem{node:node.clone(),pinned};row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())));
+            let drag=DragItem{node:node.clone(),pinned};let target=node.target().to_owned();
+            row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())))
+                .on_drag_move::<DragItem>(cx.listener(move|this,_,window,cx|{
+                    if !this.native_dragging&&hooks::left_button_down()&&hooks::cursor_outside_owned_menu()&&cx.stop_active_drag(window){
+                        this.native_drag_out(target.clone(),cx);
+                    }
+                }));
             if pinned {
                 let hash=node.item.name_hash();
                 row=row.on_drop(cx.listener(move|this,drag:&DragItem,_,cx|this.reorder(drag,hash,cx)));
@@ -1017,7 +1043,7 @@ impl Menu{
             }
         }
         div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
-            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
+            .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label)).when(submenu,|s|s.child("›"))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
     }
@@ -1031,7 +1057,7 @@ impl Menu{
         cx.notify();
     }
     fn settings_ui(&self,cx:&mut Context<Self>)->AnyElement{
-        let mut panel=div().flex().flex_col().gap_3().p_3().child(div().text_xl().child("菜单布局"));
+        let mut panel=div().flex().flex_col().gap_3().p_3().child(div().text_xl().child(self.settings.ui_text("菜单布局")));
         let mut styles=div().flex().gap_2();
         for (value,name,style) in [(0,"经典单列",MenuStyle::Classic1),(1,"经典双列",MenuStyle::Classic2),(2,"Windows 7 双列",MenuStyle::Win7)]{
             styles=styles.child(control(format!("style-{value}"),name,self.settings.style()==style,cx.listener(move|this,_,_,cx|this.set("MenuStyle",SettingValue::Int(value),cx))));
@@ -1042,9 +1068,9 @@ impl Menu{
             for (value,label) in [(0,"独立程序列表"),(1,"内嵌程序树"),(2,"隐藏全部程序入口")]{
                 modes=modes.child(control(format!("programs-style-{value}"),label,self.settings.integer("ProgramsStyle",1)==value,cx.listener(move|this,_,_,cx|this.set("ProgramsStyle",SettingValue::Int(value),cx))));
             }
-            panel=panel.child(div().text_lg().child("全部程序")).child(modes);
+            panel=panel.child(div().text_lg().child(self.settings.ui_text("全部程序"))).child(modes);
         }
-        panel=panel.child(div().text_lg().child("触发设置"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("触发设置")));
 
         for (trigger,label) in [(Trigger::Win,"Win 单键"),(Trigger::ShiftWin,"Shift + Win 单独按键"),(Trigger::Click,"开始按钮左键"),(Trigger::ShiftClick,"Shift + 开始按钮左键"),(Trigger::Middle,"开始按钮中键"),(Trigger::Hover,"开始按钮悬停")] {
             let key=trigger.setting();let mode=self.settings.integer(key,2);let command=trigger.command();
@@ -1053,7 +1079,7 @@ impl Menu{
                 if value==5&&trigger!=Trigger::Win{continue;}
                 choices=choices.child(control(format!("{key}-{value}"),name,mode==value,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(value),cx))));
             }
-            panel=panel.child(div().flex().flex_col().gap_1().child(label).child(choices));
+            panel=panel.child(div().flex().flex_col().gap_1().child(self.settings.ui_text(label)).child(choices));
             if mode==3{
                 let value=self.settings.text(command).unwrap_or_default();
                 panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().overflow_hidden().child(value))
@@ -1066,7 +1092,7 @@ impl Menu{
         }
         for (key,label) in [("CSMHotkey","RustStart 自定义快捷键"),("WSMHotkey","原生开始菜单自定义快捷键")]{
             let value=ruststart::trigger::Hotkey::format(self.settings.integer(key,0));
-            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().child(label))
+            panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().child(self.settings.ui_text(label)))
                 .child(if value.is_empty(){"未绑定".into()}else{value})
                 .child(control(format!("{key}-edit"),"编辑",false,cx.listener(move|this,_,window,cx|{
                     let value=ruststart::trigger::Hotkey::format(this.settings.integer(key,0));
@@ -1078,15 +1104,15 @@ impl Menu{
         }
         if self.settings.integer("Hover",0)!=0{
             let delay=self.settings.integer("StartHoverDelay",1000).clamp(100,10000);
-            panel=panel.child(div().flex().items_center().justify_between().child("鼠标悬停延时").child(div().flex().items_center().gap_1()
+            panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text("鼠标悬停延时")).child(div().flex().items_center().gap_1()
                 .child(control("start-hover-less","−",false,cx.listener(move|this,_,_,cx|this.set("StartHoverDelay",SettingValue::Int((delay-100).max(100)),cx))))
                 .child(format!("{delay} ms"))
                 .child(control("start-hover-more","+",false,cx.listener(move|this,_,_,cx|this.set("StartHoverDelay",SettingValue::Int((delay+100).min(10000)),cx))))));
         }
-        panel=panel.child(div().text_lg().child("系统集成（仅当前用户）"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("系统集成（仅当前用户）")));
         for (key,label,enabled) in [("autorun","登录时启动",crate::lifecycle::autostart_enabled()),("pin-context","资源管理器右键固定",crate::lifecycle::pin_menu_enabled())]{
             match enabled{
-                Ok(enabled)=>{panel=panel.child(div().flex().items_center().justify_between().child(label)
+                Ok(enabled)=>{panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label))
                     .child(control(key,if enabled{"关闭"}else{"开启"},enabled,cx.listener(move|this,_,_,cx|{
                         let setting=if key=="autorun"{"AutoStart"}else{"DisablePinExt"};
                         if this.settings.locked(setting)||!this.save_allowed{this.error=Some("设置受策略限制或配置文件不可写".into());cx.notify();return;}
@@ -1099,7 +1125,7 @@ impl Menu{
                 Err(e)=>{panel=panel.child(div().text_sm().child(format!("{label}：{e}")));},
             }
         }
-        panel=panel.child(div().text_lg().child("外观"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("外观")));
         let (skin,variation,options)=crate::skin_port::keys(self.settings.style());
         for (key,label) in [(skin,"皮肤文件"),(variation,"皮肤变体"),("MenuUsername","显示用户名"),("UserNameCommand","用户名点击命令"),("UserPictureCommand","头像点击命令")]{
             let value=self.settings.text(key).unwrap_or_default();
@@ -1111,16 +1137,16 @@ impl Menu{
                     this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
                 }))));
         }
-        panel=panel.child(control("skin-options","编辑皮肤选项",false,cx.listener(move|this,_,window,cx|{
+        panel=panel.child(control("skin-options",self.settings.ui_text("编辑皮肤选项"),false,cx.listener(move|this,_,window,cx|{
             let value=this.settings.text(options).unwrap_or_default();
             let editor=cx.new(|cx|TextareaState::new(window,cx).rows(10).default_value(value));
             this.navigate(Page::Customize(options.into(),editor),cx);
         })));
-        panel=panel.child(div().flex().items_center().justify_between().child("菜单透明度").child(div().flex().items_center().gap_2()
+        panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text("菜单透明度")).child(div().flex().items_center().gap_2()
             .child(control("glass-less","−",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)-5).max(20);this.set("GlassOpacity",SettingValue::Int(value),cx);})))
             .child(format!("{}%",self.settings.integer("GlassOpacity",50).clamp(20,100)))
             .child(control("glass-more","+",false,cx.listener(|this,_,_,cx|{let value=(this.settings.integer("GlassOpacity",50)+5).min(100);this.set("GlassOpacity",SettingValue::Int(value),cx);})))));
-        panel=panel.child(div().text_lg().child("高级菜单选项"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("高级菜单选项")));
         for (key,label) in [
             ("SingleClickFolders","单击打开文件夹（箭头展开）"),("OpenTruePath","打开快捷方式指向的文件夹"),
             ("SelectLastShutdown","打开电源菜单时选中末项"),("HybridShutdown","允许混合关机"),
@@ -1128,10 +1154,11 @@ impl Menu{
             ("ReportSkinErrors","报告皮肤解析错误"),("GlassOverride","使用自定义玻璃颜色"),
             ("SubMenuAnimationAlways","每次展开子菜单均播放动画"),("MainMenuAnimate","菜单页面切换动画"),("EnableExplorer","允许从菜单打开文件夹"),
             ("CheckWinUpdates","检测待重启的 Windows 更新"),("StartScreenShortcut","显示原生开始菜单入口"),
+            ("CascadingMenu","右键菜单分组 RustStart 操作"),("SameSizeColumns","等宽菜单列"),("BoldSettings","强调菜单设置入口"),
         ]{
             if !self.settings.enabled(key){continue;}
             let enabled=self.settings.boolean(key,false);
-            panel=panel.child(div().flex().items_center().justify_between().child(label)
+            panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label))
                 .child(control(format!("advanced-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx)))));
         }
         for (key,label) in [
@@ -1143,6 +1170,7 @@ impl Menu{
             ("UserPicturePath","自定义头像图片路径"),("MenuCaption","经典菜单标题"),
             ("InfotipDelay","项目提示显示/隐藏延时（毫秒，逗号分隔）"),("FolderInfotipDelay","文件夹提示显示/隐藏延时（毫秒，逗号分隔）"),
             ("MainMenuAnimationSpeed","主菜单动画时长（毫秒）"),("SubMenuAnimationSpeed","子菜单动画时长（毫秒）"),
+            ("DragHideDelay","拖出菜单后隐藏延时（毫秒）"),
         ]{
             if !self.settings.enabled(key){continue;}
             let value=match self.settings.value(key){Some(SettingValue::Int(v))=>v.to_string(),Some(SettingValue::Text(v))=>v,_=>continue};
@@ -1160,16 +1188,19 @@ impl Menu{
             for (value,name) in [(-1,"系统"),(0,"不播放"),(1,"淡入"),(2,"滑入"),(3,"随机")]{
                 choices=choices.child(control(format!("{key}-{value}"),name,self.settings.integer(key,-1)==value,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(value),cx))));
             }
-            panel=panel.child(div().child(label)).child(choices);
+            panel=panel.child(div().child(self.settings.ui_text(label))).child(choices);
         }
+        let mut scrolling=div().flex().flex_wrap().gap_1();
+        for (value,label) in [(0,"单列滚动"),(1,"多列"),(2,"自动")]{scrolling=scrolling.child(control(format!("scroll-type-{value}"),label,self.settings.integer("ScrollType",1)==value,cx.listener(move|this,_,_,cx|this.set("ScrollType",SettingValue::Int(value),cx))));}
+        panel=panel.child(self.settings.ui_text("程序子菜单布局")).child(scrolling);
         if self.settings.enabled("JumplistKeys"){
             let mut row=div().flex().gap_1().flex_wrap();
             for (i,label) in [(0,"选中"),(1,"启动"),(2,"打开跳转列表")]{
                 row=row.child(control(format!("jump-key-{i}"),label,self.settings.integer("JumplistKeys",0)==i,cx.listener(move|this,_,_,cx|this.set("JumplistKeys",SettingValue::Int(i),cx))));
             }
-            panel=panel.child(div().child("跳转列表助记键")).child(row);
+            panel=panel.child(div().child(self.settings.ui_text("跳转列表助记键"))).child(row);
         }
-        panel=panel.child(div().text_lg().child("菜单声音"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("菜单声音")));
         for (key,label) in [("SoundMain","打开开始菜单"),("SoundPopup","展开子菜单"),("SoundCommand","执行命令"),("SoundDrop","拖放项目")]{
             let value=self.settings.text(key).unwrap_or_default();
             panel=panel.child(div().flex().gap_2().items_center().justify_between().child(div().flex_1().overflow_hidden().child(format!("{label}：{value}")))
@@ -1181,23 +1212,23 @@ impl Menu{
                 })))
                 .child(control(format!("sound-preview-{key}"),"试听",false,cx.listener(move|this,_,_,_|crate::menu_sound::play(&this.settings,key)))));
         }
-        panel=panel.child(div().text_lg().child("搜索框"));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("搜索框")));
         let mut modes=div().flex().gap_2();
         for (value,label) in [(0,"隐藏"),(1,"普通"),(2,"Tab 激活")]{
             modes=modes.child(control(format!("searchbox-{value}"),label,self.settings.integer("SearchBox",1)==value,cx.listener(move|this,_,_,cx|this.set("SearchBox",SettingValue::Int(value),cx))));
         }
         panel=panel.child(modes);
         let custom=self.settings.boolean("SearchHint",false);
-        panel=panel.child(div().flex().items_center().justify_between().child("自定义搜索提示")
+        panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text("自定义搜索提示"))
             .child(control("search-hint-toggle",if custom{"开启"}else{"关闭"},custom,cx.listener(move|this,_,_,cx|this.set("SearchHint",SettingValue::Bool(!custom),cx))))
-            .when(custom,|row|row.child(control("search-hint-edit","编辑提示",false,cx.listener(|this,_,window,cx|{
+            .when(custom,|row|row.child(control("search-hint-edit",self.settings.ui_text("编辑提示"),false,cx.listener(|this,_,window,cx|{
                 let value=this.settings.text("SearchHintText").unwrap_or_default();
                 let input=cx.new(|cx|InputState::new(window,cx));
                 input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
                 this.navigate(Page::EditSetting("SearchHintText".into(),"搜索提示".into(),input),cx);
             })))));
         if self.settings.style()!=MenuStyle::Win7{
-            panel=panel.child(control("search-files-command","编辑搜索文件命令",false,cx.listener(|this,_,window,cx|{
+            panel=panel.child(control("search-files-command",self.settings.ui_text("编辑搜索文件命令"),false,cx.listener(|this,_,window,cx|{
                 let value=this.settings.text("SearchFilesCommand").unwrap_or_default();
                 let input=cx.new(|cx|InputState::new(window,cx));
                 input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
@@ -1205,7 +1236,7 @@ impl Menu{
             })));
             for (key,label,default) in [("SearchResults","每类初始结果数",5),("SearchResultsMax","展开类别结果数",20)]{
                 let value=self.settings.integer(key,default).clamp(0,100);
-                panel=panel.child(div().flex().items_center().justify_between().child(label).child(div().flex().items_center().gap_2()
+                panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label)).child(div().flex().items_center().gap_2()
                     .child(control(format!("{key}-less"),"−",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value-1).max(0)),cx))))
                     .child(value.to_string())
                     .child(control(format!("{key}-more"),"+",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value+1).min(100)),cx))))));
@@ -1217,32 +1248,32 @@ impl Menu{
                 let name=commands::shutdown_button(value).map(power_label).unwrap_or("仅展开");
                 modes=modes.child(control(format!("shutdown-mode-{value}"),name,self.settings.integer("ShutdownCommand",1)==value,cx.listener(move|this,_,_,cx|this.set("ShutdownCommand",SettingValue::Int(value),cx))));
             }
-            panel=panel.child(div().text_lg().child("电源主按钮")).child(modes)
-                .child(control("edit-power-list","编辑电源子菜单命令",false,cx.listener(|this,_,window,cx|{
+            panel=panel.child(div().text_lg().child(self.settings.ui_text("电源主按钮"))).child(modes)
+                .child(control("edit-power-list",self.settings.ui_text("编辑电源子菜单命令"),false,cx.listener(|this,_,window,cx|{
                     let input=cx.new(|cx|InputState::new(window,cx).placeholder("留空显示全部，或用逗号分隔命令名"));
                     let value=this.settings.text("ShutdownW7").unwrap_or_default();input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
                     this.navigate(Page::EditSetting("ShutdownW7".into(),"允许显示的电源命令".into(),input),cx);
                 })));
         }
-        panel=panel.child(div().text_lg().child("固定项来源"));
-        panel=panel.child(div().flex().gap_2().child(control("fast-pins","用户开始菜单",self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
-            .child(control("dedicated-pins","独立固定目录",self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("固定项来源")));
+        panel=panel.child(div().flex().gap_2().child(control("fast-pins",self.settings.ui_text("用户开始菜单"),self.settings.integer("PinnedPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(0),cx))))
+            .child(control("dedicated-pins",self.settings.ui_text("独立固定目录"),self.settings.integer("PinnedPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("PinnedPrograms",SettingValue::Int(1),cx)))));
         if self.settings.pinned_mode()==ruststart::openshell::menu_history::PinnedMode::DedicatedFolder{
             let value=self.settings.text("PinnedItemsPath").unwrap_or_default();
             panel=panel.child(div().flex().items_center().gap_2().child(div().flex_1().overflow_hidden().child(value))
-                .child(control("edit-pin-dir","更改固定目录",false,cx.listener(|this,_,window,cx|{
+                .child(control("edit-pin-dir",self.settings.ui_text("更改固定目录"),false,cx.listener(|this,_,window,cx|{
                     let value=this.settings.text("PinnedItemsPath").unwrap_or_default();let input=cx.new(|cx|InputState::new(window,cx));
                     input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
                     this.navigate(Page::EditSetting("PinnedItemsPath".into(),"RustStart 独立固定目录".into(),input),cx);
                 })))
-                .child(control("reset-pin-dir","恢复默认",false,cx.listener(|this,_,_,cx|{
+                .child(control("reset-pin-dir",self.settings.ui_text("恢复默认"),false,cx.listener(|this,_,_,cx|{
                     this.settings.reset("PinnedItemsPath");this.persist();this.restart_watch(cx);this.refresh(cx);
                 }))));
         }
         for (key,label) in [("EnableGlass","启用玻璃模糊"),("EnableTouch","触摸设备增大菜单点击目标"),("EnableAccessibility","菜单无障碍事件通知"),("AllProgramsMetro","显示应用文件夹"),("FoldersFirst","文件夹优先"),("ExpandFolderLinks","展开文件夹快捷方式"),("MainSortOnce","主菜单初次排序后保留顺序"),("HighlightNew","突出显示新安装的程序"),("HighlightNewApps","突出显示新安装的应用"),("RecentProgsTop","最近程序置顶"),("RecentSortName","最近程序按名称排序"),("MainSortZA","主菜单倒序"),("NumericSort","数字自然排序"),("MoreResults","显示更多搜索结果"),("SearchSelect","唤起时选中搜索框"),("SearchTrack","常用程序优先排序"),("SearchPrograms","搜索程序"),("SearchAutoComplete","输入路径时自动补全"),("SearchPath","搜索 PATH 中的程序"),("SearchFiles","搜索文件"),("SearchContents","搜索文件内容"),("SearchInternet","显示互联网搜索入口"),("SearchCategories","按 Windows 库分类文件"),("SearchMetroSettings","搜索现代设置"),("SearchKeywords","搜索系统设置关键词"),("SearchMetroApps","搜索打包应用"),("SearchSubWord","匹配词内文本"),("EnableContextMenu","右键菜单"),("ShowNewFolder","右键新建文件夹/快捷方式"),("EnableDragDrop","拖放排序"),("EnableJumplists","跳转列表"),("Update","启动时检查更新"),("EnableAccelerators","菜单访问键"),("AltAccelerators","仅 Alt 激活访问键"),("RecentMetroApps","最近/常用中显示打包应用")]{
             let enabled=self.settings.boolean(key,true);
             let available=self.settings.enabled(key);
-            let mut row=div().w_full().flex().items_center().justify_between().child(label);
+            let mut row=div().w_full().flex().items_center().justify_between().child(self.settings.ui_text(label));
             if available{
                 row=row.child(control(format!("setting-{key}"),if enabled{"开启"}else{"关闭"},enabled,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Bool(!enabled),cx))));
             }else{
@@ -1252,77 +1283,77 @@ impl Menu{
         }
         for (key,label,default,min,max,step) in [("SmallIconSize","小图标尺寸",24,12,64,4),("LargeIconSize","大图标尺寸",34,12,64,4),("MaxRecentDocuments","最近文档数量",15,0,100,1),("MaxRecentPrograms","最近程序数量",10,1,40,1)]{
             let value=self.settings.integer(key,default);let value=if value<0{default}else{value};
-            panel=panel.child(div().flex().items_center().justify_between().child(label).child(div().flex().items_center().gap_2()
+            panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label)).child(div().flex().items_center().gap_2()
                 .child(control(format!("{key}-less"),"−",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value-step).max(min)),cx))))
                 .child(value.to_string())
                 .child(control(format!("{key}-more"),"+",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value+step).min(max)),cx))))
                 .child(control(format!("{key}-default"),"默认",false,cx.listener(move|this,_,_,cx|{this.settings.reset(key);this.persist();cx.notify();})))));
         }
-        panel=panel.child(control("reset-pin-order","恢复固定项自动排序",false,cx.listener(|this,_,_,cx|{
+        panel=panel.child(control("reset-pin-order",self.settings.ui_text("恢复固定项自动排序"),false,cx.listener(|this,_,_,cx|{
             this.settings.order.remove("pinned");this.persist();this.refresh(cx);
         })));
         let mut recent_sort=div().flex().gap_2();
         for (value,label) in [(0,"名称"),(1,"文件类型"),(2,"日期（最近优先）")]{
             recent_sort=recent_sort.child(control(format!("doc-sort-{value}"),label,self.settings.integer("SortRecentDocuments",0)==value,cx.listener(move|this,_,_,cx|this.set("SortRecentDocuments",SettingValue::Int(value),cx))));
         }
-        panel=panel.child(div().text_lg().child("最近文档排序")).child(recent_sort);
-        panel=panel.child(div().text_lg().child("最近使用")).child(div().flex().gap_2()
-            .child(control("recent-off","不显示",self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
-            .child(control("recent-on","最近启动",self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
-            .child(control("recent-clear","清空历史",false,cx.listener(|this,_,_,cx|this.clear_recent(cx)))));
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("最近文档排序"))).child(recent_sort);
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("最近使用"))).child(div().flex().gap_2()
+            .child(control("recent-off",self.settings.ui_text("不显示"),self.settings.integer("RecentPrograms",1)==0,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(0),cx))))
+            .child(control("recent-on",self.settings.ui_text("最近启动"),self.settings.integer("RecentPrograms",1)==1,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(1),cx))))
+            .child(control("recent-clear",self.settings.ui_text("清空历史"),false,cx.listener(|this,_,_,cx|this.clear_recent(cx)))));
         let mut keys=div().flex().gap_2();
         for (value,label) in [(0,"无访问键"),(1,"名称访问键"),(2,"显示数字键"),(3,"隐藏数字键")]{
             keys=keys.child(control(format!("recent-keys-{value}"),label,self.settings.integer("RecentProgKeys",3)==value,cx.listener(move|this,_,_,cx|this.set("RecentProgKeys",SettingValue::Int(value),cx))));
         }
-        panel=panel.child(div().text_sm().child("最近程序访问键")).child(keys);
-        panel=panel.child(control("frequent-programs","常用程序（Windows 使用记录）",self.settings.integer("RecentPrograms",1)==2,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(2),cx))));
-        panel=panel.child(control("customize","自定义菜单",false,cx.listener(|this,_,window,cx|{
+        panel=panel.child(div().text_sm().child(self.settings.ui_text("最近程序访问键"))).child(keys);
+        panel=panel.child(control("frequent-programs",self.settings.ui_text("常用程序（Windows 使用记录）"),self.settings.integer("RecentPrograms",1)==2,cx.listener(|this,_,_,cx|this.set("RecentPrograms",SettingValue::Int(2),cx))));
+        panel=panel.child(control("customize",self.settings.ui_text("自定义菜单"),false,cx.listener(|this,_,window,cx|{
             let key=match this.settings.style(){MenuStyle::Classic1=>"MenuItems1",MenuStyle::Classic2=>"MenuItems2",MenuStyle::Win7=>"MenuItems7"};
             let text=this.settings.text(key).unwrap_or_default();
             let editor=cx.new(|cx|TextareaState::new(window,cx).rows(13).default_value(text));
             this.navigate(Page::Customize(key.to_owned(),editor),cx);
         })));
-        panel=panel.child(control("backup-settings","导入 / 导出 Open-Shell XML 设置",false,cx.listener(|this,_,window,cx|{
+        panel=panel.child(control("backup-settings",self.settings.ui_text("导入 / 导出 Open-Shell XML 设置"),false,cx.listener(|this,_,window,cx|{
             let path=runtime_settings::settings_path().map(|p|p.with_file_name("start-menu-backup.xml").to_string_lossy().into_owned()).unwrap_or_default();
             let field=cx.new(|cx|InputState::new(window,cx).placeholder("XML 文件完整路径"));
             field.update(cx,|state,cx|state.set_value(path.as_str(),window,cx));
             this.backup_notice=None;this.navigate(Page::Backup(field),cx);
         })));
-        panel=panel.child(div().flex().gap_2().child(control("open-settings-file","打开配置文件",false,cx.listener(|this,_,_,cx|{
+        panel=panel.child(div().flex().gap_2().child(control("open-settings-file",self.settings.ui_text("打开配置文件"),false,cx.listener(|this,_,_,cx|{
             this.persist();if let Ok(path)=runtime_settings::settings_path(){this.launch(&path.to_string_lossy(),None,false,cx);}
-        }))).child(control("reload-settings","重新读取配置",false,cx.listener(|this,_,_,cx|{
+        }))).child(control("reload-settings",self.settings.ui_text("重新读取配置"),false,cx.listener(|this,_,_,cx|{
             match runtime_settings::load(){Ok(settings)=>{this.settings=settings;this.save_allowed=true;this.update_theme();
                 if let Some(h)=&this.hook{h.configure(&this.settings);}
                 this.restart_watch(cx);this.refresh(cx);},Err(e)=>this.error=Some(e.to_string())}cx.notify();
-        }))).child(control("reset-layout","恢复菜单布局",false,cx.listener(|this,_,_,cx|{
+        }))).child(control("reset-layout",self.settings.ui_text("恢复菜单布局"),false,cx.listener(|this,_,_,cx|{
             for key in ["MenuStyle","MenuItems1","MenuItems2","MenuItems7"]{this.settings.reset(key);}this.persist();this.refresh(cx);
         }))));
         let language=self.settings.text("Language").unwrap_or_default();
-        panel=panel.child(div().text_lg().child("自定义菜单翻译"))
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("自定义菜单翻译")))
             .child(div().flex().items_center().gap_2().child(if language.is_empty(){"zh-CN".to_string()}else{language})
-                .child(control("language-edit","语言代码",false,cx.listener(|this,_,window,cx|{
+                .child(control("language-edit",self.settings.ui_text("语言代码"),false,cx.listener(|this,_,window,cx|{
                     let value=this.settings.text("Language").unwrap_or_default();
                     let field=cx.new(|cx|InputState::new(window,cx).placeholder("zh-CN / en-US"));
                     field.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));
                     this.navigate(Page::EditSetting("Language".into(),"翻译文件语言代码".into(),field),cx);
                 })))
-                .child(control("language-folder","打开配置目录",false,cx.listener(|this,_,_,cx|{
+                .child(control("language-folder",self.settings.ui_text("打开配置目录"),false,cx.listener(|this,_,_,cx|{
                     if let Ok(dir)=ruststart::config_dir(){this.launch(&dir.to_string_lossy(),None,false,cx);}
                 }))));
-        panel=panel.child(div().text_lg().child("版本更新"))
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("版本更新")))
             .child(div().flex().items_center().gap_2().child(concat!("当前版本 ",env!("CARGO_PKG_VERSION")))
-                .child(control("check-updates","检查更新",false,cx.listener(|this,_,_,cx|this.check_updates(true,cx)))))
+                .child(control("check-updates",self.settings.ui_text("检查更新"),false,cx.listener(|this,_,_,cx|this.check_updates(true,cx)))))
             .when_some(self.update_status.clone(),|d,status|d.child(status))
             .when_some(self.update_available.as_ref().map(|u|u.url.clone()),|d,url|
-                d.child(control("download-update","打开正式版本页面",false,cx.listener(move|this,_,_,cx|this.launch(&url,None,false,cx)))))
+                d.child(control("download-update",self.settings.ui_text("打开正式版本页面"),false,cx.listener(move|this,_,_,cx|this.launch(&url,None,false,cx)))))
             .when(!self.update_checking&&self.update_available.as_ref().is_some_and(|u|u.installable)&&crate::update_port::installable_here(),|d|
-                d.child(control("install-update","下载、校验并安装更新（将重启 RustStart）",true,cx.listener(|this,_,_,cx|this.install_update(cx)))));
+                d.child(control("install-update",self.settings.ui_text("下载、校验并安装更新（将重启 RustStart）"),true,cx.listener(|this,_,_,cx|this.install_update(cx)))));
         let logging=self.settings.log_categories!=0;
-        panel=panel.child(div().text_lg().child("诊断")).child(div().flex().items_center().gap_2()
+        panel=panel.child(div().text_lg().child(self.settings.ui_text("诊断"))).child(div().flex().items_center().gap_2()
             .child(control("diagnostic-toggle",if logging{"停止诊断记录"}else{"开启诊断记录"},logging,cx.listener(move|this,_,_,cx|{
                 this.settings.log_categories=if logging{0}else{diagnostics::ALL};this.persist();cx.notify();
             })))
-            .child(control("diagnostics-open","打开诊断日志",false,cx.listener(|this,_,_,cx|{
+            .child(control("diagnostics-open",self.settings.ui_text("打开诊断日志"),false,cx.listener(|this,_,_,cx|{
                 match diagnostics::path(){
                     Ok(path) if path.is_file()=>this.launch(&path.to_string_lossy(),None,false,cx),
                     _=>{this.error=Some("尚无诊断日志".into());cx.notify();}
@@ -1379,14 +1410,14 @@ impl Render for Menu {
             if self.searching{list=list.child(if autocomplete{"正在读取路径…"}else{"正在搜索 Windows 索引…"});}
             if let Some(warning)=&self.search_warning{list=list.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
             if !autocomplete&&self.settings.boolean("SearchFiles",true)&&self.settings.boolean("MoreResults",true){
-                let query=query.clone();list=list.child(control("full-search","在 Windows 搜索中查看全部结果",false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
+                let query=query.clone();list=list.child(control("full-search",self.settings.ui_text("在 Windows 搜索中查看全部结果"),false,cx.listener(move|this,_,_,cx|this.launch(&shell_port::search_uri(&query),None,false,cx))));
             }
             if !autocomplete&&!self.searching&&self.settings.boolean("SearchInternet",true){
                 let query=query.clone();
                 let label=self.settings.translations.find("Menu.SearchInternet").unwrap_or("搜索互联网").to_owned();
                 list=list.child(control("internet-search",label,false,cx.listener(move|this,_,_,cx|this.internet_search(&query,cx))));
             }
-            if empty&&!self.searching {list=list.child("没有匹配的应用或文件");}
+            if empty&&!self.searching {list=list.child(self.settings.ui_text("没有匹配的应用或文件"));}
             body=body.child(list);
         }else{
             let inline_programs=self.inline_programs();
@@ -1395,8 +1426,8 @@ impl Render for Menu {
                     let recent=if self.settings.integer("RecentPrograms",1)==0{Vec::new()}else{self.recent()};
                     let mut left=div().flex().flex_col().flex_1().min_w(px(270.)).gap_3();
                     if inline_programs{
-                        left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("全部程序"))
-                            .child(control("close-program-tree","‹ 返回固定项",false,cx.listener(|this,_,_,cx|this.back(cx)))))
+                        left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child(self.settings.ui_text("全部程序")))
+                            .child(control("close-program-tree",self.settings.ui_text("‹ 返回固定项"),false,cx.listener(|this,_,_,cx|this.back(cx)))))
                             .child(self.program_tree(cx));
                     }else{
                     if self.settings.boolean("RecentProgsTop",false)&&!layout.no_implicit_recent&&!recent.is_empty(){
@@ -1404,7 +1435,7 @@ impl Render for Menu {
                         for (i,n) in recent.iter().enumerate(){left=left.child(self.node_row(n,false,format!("recent-{i}"),false,cx));}
                     }
                     let show_programs=show_programs_for_style(&self.settings);
-                    left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child("已固定")).when(show_programs,|row|row.child(control("all-apps","全部程序 ›",false,cx.listener(|this,_,window,cx|this.open_programs(window,cx))))));
+                    left=left.child(div().flex().items_center().justify_between().child(div().text_lg().child(self.settings.ui_text("已固定"))).when(show_programs,|row|row.child(control("all-apps",self.settings.ui_text("全部程序 ›"),false,cx.listener(|this,_,window,cx|this.open_programs(window,cx))))));
                     let mut pinned=div().id("pin-grid").w_full().min_h(px(88.)).flex().flex_wrap().gap_1();
                     for (i,n) in self.catalog.pinned.iter().enumerate(){pinned=pinned.child(self.node_row(n,true,format!("pin-{i}"),true,cx));}
                     if self.catalog.pinned.is_empty(){pinned=pinned.child(div().text_sm().text_color(rgb(0xb6cbd2)).p_3().child(if self.loading{"正在载入固定项…"}else{"在全部应用中右键固定，或拖入此处"}));}
@@ -1444,7 +1475,7 @@ impl Render for Menu {
                     if let Page::Folder(_,_,items,false)=&self.page{
                         for (i,item) in items.iter().enumerate(){list=list.child(self.command_row(item,format!("folder-command-{i}"),0,cx));}
                     }
-                    if matches!(self.page,Page::Programs)&&self.settings.boolean("AllProgramsMetro",true){list=list.child(control("packaged-apps","应用 ›",false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx))));}
+                    if matches!(self.page,Page::Programs)&&self.settings.boolean("AllProgramsMetro",true){list=list.child(control("packaged-apps",self.settings.ui_text("应用 ›"),false,cx.listener(|this,_,_,cx|this.navigate(Page::Apps,cx))));}
                     if nodes.is_empty(){list=list.child(if self.loading{"正在加载…"}else{"没有项目"});}
                     body=body.child(list);
                 }
@@ -1453,7 +1484,7 @@ impl Render for Menu {
                 Page::Rename(node,field)=>{
                     let node=node.clone();let field2=field.clone();
                     body=body.child(div().flex().flex_col().gap_3().p_3().child(node.name().to_owned()).child(Input::new(field))
-                        .child(control("rename-confirm","确认重命名",true,cx.listener(move|this,_,_,cx|{
+                        .child(control("rename-confirm",self.settings.ui_text("确认重命名"),true,cx.listener(move|this,_,_,cx|{
                             let value=field2.read(cx).value().to_string();
                             this.execute_file_edit(node.clone(),shell_port::FileEdit::Rename(value),cx);
                         }))));
@@ -1462,7 +1493,7 @@ impl Render for Menu {
                     let directory=directory.clone();let name_field=name.clone();let target_field=target.clone();
                     body=body.child(div().flex().flex_col().gap_3().p_3().child(directory.to_string_lossy().into_owned())
                         .child(Input::new(name)).when_some(target.as_ref(),|d,t|d.child(Input::new(t)))
-                        .child(control("create-item","创建",true,cx.listener(move|this,_,_,cx|{
+                        .child(control("create-item",self.settings.ui_text("创建"),true,cx.listener(move|this,_,_,cx|{
                             let name=name_field.read(cx).value().to_string();
                             let target=target_field.as_ref().map(|field|field.read(cx).value().to_string());
                             this.create_menu_item(directory.clone(),name,target,cx);
@@ -1471,12 +1502,12 @@ impl Render for Menu {
                 Page::Recycle(node)=>{
                     let node=node.clone();
                     body=body.child(div().flex().flex_col().gap_3().p_3().child(format!("将项目移到回收站：{}",node.name()))
-                        .child(node.target().to_owned()).child(control("recycle-confirm","确认移到回收站",true,cx.listener(move|this,_,_,cx|this.execute_file_edit(node.clone(),shell_port::FileEdit::Recycle,cx)))));
+                        .child(node.target().to_owned()).child(control("recycle-confirm",self.settings.ui_text("确认移到回收站"),true,cx.listener(move|this,_,_,cx|this.execute_file_edit(node.clone(),shell_port::FileEdit::Recycle,cx)))));
                 }
                 Page::EditSetting(key,title,field)=>{
                     let key=key.clone();let field2=field.clone();
                     body=body.child(div().flex().flex_col().gap_3().p_3().child(title.clone()).child(Input::new(field))
-                        .child(control("edit-save","应用",true,cx.listener(move|this,_,_,cx|{
+                        .child(control("edit-save",self.settings.ui_text("应用设置"),true,cx.listener(move|this,_,_,cx|{
                             let value=field2.read(cx).value().to_string();
                             if matches!(key.as_str(),"CSMHotkey"|"WSMHotkey"){
                                 match ruststart::trigger::Hotkey::parse(&value){
@@ -1495,10 +1526,10 @@ impl Render for Menu {
                 Page::Backup(field)=>{
                     let import=field.clone();let export=field.clone();
                     let mut panel=div().p_3().flex().flex_col().gap_3()
-                        .child("支持 Open-Shell StartMenu XML 设置。导入会恢复备份中的菜单设置并重置缺省项，不涉及任务栏外观、应用固定记录和最近历史。")
+                        .child(self.settings.ui_text("支持 Open-Shell StartMenu XML 设置。导入会恢复备份中的菜单设置并重置缺省项，不涉及任务栏外观、应用固定记录和最近历史。"))
                         .child(Input::new(field))
                         .child(div().flex().gap_2()
-                            .child(control("backup-export","导出至新文件",false,cx.listener(move|this,_,_,cx|{
+                            .child(control("backup-export",self.settings.ui_text("导出至新文件"),false,cx.listener(move|this,_,_,cx|{
                                 let path=std::path::PathBuf::from(export.read(cx).value().trim());
                                 match settings_backup::save_file(&this.settings,&path){
                                     Ok(())=>{this.error=None;this.backup_notice=Some(format!("已导出：{}",path.display()));}
@@ -1506,7 +1537,7 @@ impl Render for Menu {
                                 }
                                 cx.notify();
                             })))
-                            .child(control("backup-import","确认导入并应用",true,cx.listener(move|this,_,_,cx|{
+                            .child(control("backup-import",self.settings.ui_text("确认导入并应用"),true,cx.listener(move|this,_,_,cx|{
                                 let path=std::path::PathBuf::from(import.read(cx).value().trim());
                                 match settings_backup::restore_file(&this.settings,&path){
                                     Ok((settings,ignored))=>{
@@ -1525,8 +1556,8 @@ impl Render for Menu {
                                 cx.notify();
                             }))));
                     panel=panel.child(div().border_t_1().border_color(rgba(0xacc5cf33)).pt_3().flex().flex_col().gap_2()
-                        .child("已安装的 Open-Shell 数据可单独迁移。导入仅合并用户设置和最近记录；固定项复制到 RustStart 默认独立目录，不覆盖现有文件。")
-                        .child(control("import-source-registry","导入 Open-Shell 用户设置及最近记录",false,cx.listener(|this,_,_,cx|{
+                        .child(self.settings.ui_text("已安装的 Open-Shell 数据可单独迁移。导入仅合并用户设置和最近记录；固定项复制到 RustStart 默认独立目录，不覆盖现有文件。"))
+                        .child(control("import-source-registry",self.settings.ui_text("导入 Open-Shell 用户设置及最近记录"),false,cx.listener(|this,_,_,cx|{
                             if !this.save_allowed{this.error=Some("当前配置不可写，请先修复".into());cx.notify();return;}
                             match ruststart::openshell::registry_policy::import_user(&this.settings){
                                 Ok((settings,count))=>match runtime_settings::save(&settings){
@@ -1537,7 +1568,7 @@ impl Render for Menu {
                                 Err(e)=>this.error=Some(e),
                             }cx.notify();
                         })))
-                        .child(control("copy-source-pins","复制 Open-Shell 固定项（不覆盖）",false,cx.listener(|this,_,_,cx|{
+                        .child(control("copy-source-pins",self.settings.ui_text("复制 Open-Shell 固定项（不覆盖）"),false,cx.listener(|this,_,_,cx|{
                             let task=cx.background_spawn(async{shell_port::migrate_source_pins()});
                             cx.spawn(async move|this,cx|{
                                 let result=task.await;
@@ -1557,7 +1588,7 @@ impl Render for Menu {
                     body=body.child(div().p_3().flex().flex_col().gap_2()
                         .child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
                         .child(Textarea::new(&editor))
-                        .child(control("apply-layout","应用菜单",true,cx.listener(move|this,_,_,cx|{
+                        .child(control("apply-layout",self.settings.ui_text("应用菜单"),true,cx.listener(move|this,_,_,cx|{
                             let text=editor.read(cx).value().to_string();
                             if text.len()>256*1024||text.contains('\0'){this.error=Some("菜单配置过长或包含无效字符".into());cx.notify();return;}
                             this.set(&key,SettingValue::Text(text),cx);
@@ -1566,7 +1597,7 @@ impl Render for Menu {
                 }
                 Page::Jumps(_,groups)=>{
                     let mut list=div().p_2().flex().flex_col().gap_2();
-                    if groups.is_empty(){list=list.child("没有可用的最近或常用文档");}
+                    if groups.is_empty(){list=list.child(self.settings.ui_text("没有可用的最近或常用文档"));}
                     for (group,items) in groups{
                         list=list.child(div().text_lg().child(group.clone()));
                         for (i,item) in items.iter().enumerate(){
@@ -1607,51 +1638,62 @@ impl Render for Menu {
             }
         }
         if !searching&&!matches!(self.page,Page::Home)&&!self.inline_programs(){
-            shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
+            shell=shell.child(div().flex().items_center().gap_3().child(control("back",self.settings.ui_text("‹ 返回"),false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.settings.ui_text(&self.page.title()))));
         }
         if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Customize(_, _)|Page::Backup(_)){
             shell=shell.child(Input::new(&self.search));
         }
         shell=shell.child(body);
         if let Some((node,pinned))=&self.context{
+            let cascade_context=self.settings.boolean("CascadingMenu",false);
+            let expanded=!cascade_context||self.context_expanded.as_deref()==Some(node.target());
             let mut actions=div().rounded_lg().p_3().bg(rgba(0x253d47ee)).flex().flex_col().gap_2().child(div().text_sm().child(node.name().to_owned()));
             let n=node.clone();let pin=*pinned;
+            if cascade_context{
+                let target=node.target().to_owned();
+                actions=actions.child(div().flex().gap_2().child(control("context-group",if expanded{"RustStart ⌄"}else{"RustStart ›"},expanded,cx.listener(move|this,_,_,cx|{
+                    this.context_expanded=if expanded{None}else{Some(target.clone())};cx.notify();
+                }))).child({let target=node.target().to_owned();control("context-native-group",self.settings.ui_text("系统操作"),false,cx.listener(move|this,_,_,cx|this.native_context(target.clone(),cx)))})
+                    .child(control("context-group-close",self.settings.ui_text("关闭"),false,cx.listener(|this,_,_,cx|{this.context=None;this.context_expanded=None;cx.notify();}))));
+            }
+            if expanded{
             actions=actions.child(div().flex().flex_wrap().gap_2()
                 .child(control("context-pin",if pin{"取消固定"}else{"固定到开始菜单"},false,cx.listener(move|this,_,_,cx|this.pin_change(n.clone(),pin,cx))))
-                .child({let target=node.target().to_owned();control("context-admin","以管理员身份运行",false,cx.listener(move|this,_,_,cx|this.launch(&target,None,true,cx)))})
-                .child({let target=node.target().to_owned();control("context-location","打开文件位置",false,cx.listener(move|this,_,_,cx|{if let Err(e)=shell_port::open_location(&target){this.error=Some(e);}cx.notify();}))})
-                .child({let target=node.target().to_owned();control("context-properties","属性",false,cx.listener(move|this,_,_,cx|{
+                .child({let target=node.target().to_owned();control("context-admin",self.settings.ui_text("以管理员身份运行"),false,cx.listener(move|this,_,_,cx|this.launch(&target,None,true,cx)))})
+                .child({let target=node.target().to_owned();control("context-location",self.settings.ui_text("打开文件位置"),false,cx.listener(move|this,_,_,cx|{if let Err(e)=shell_port::open_location(&target){this.error=Some(e);}cx.notify();}))})
+                .child({let target=node.target().to_owned();control("context-properties",self.settings.ui_text("属性"),false,cx.listener(move|this,_,_,cx|{
                     if let Err(e)=shell_port::properties(&target){this.error=Some(e);}else{this.context=None;if let Some(h)=&this.hook{h.dismiss();}}cx.notify();
                 }))})
-                .child({let target=node.target().to_owned();control("context-native","更多系统操作",false,cx.listener(move|this,_,_,cx|{
+                .child({let target=node.target().to_owned();control("context-native",self.settings.ui_text("更多系统操作"),false,cx.listener(move|this,_,_,cx|{
                     this.native_context(target.clone(),cx);
                 }))})
-                .child(control("context-close","关闭",false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
+                .child(control("context-close",self.settings.ui_text("关闭"),false,cx.listener(|this,_,_,cx|{this.context=None;cx.notify();}))));
             if self.recent().iter().any(|n|n.target().eq_ignore_ascii_case(node.target())){
                 let n=node.clone();
-                actions=actions.child(control("recent-remove","从最近使用移除",false,cx.listener(move|this,_,_,cx|this.remove_recent(&n,cx))));
+                actions=actions.child(control("recent-remove",self.settings.ui_text("从最近使用移除"),false,cx.listener(move|this,_,_,cx|this.remove_recent(&n,cx))));
             }
             if self.settings.boolean("EnableDragDrop",true)&&!node.item.is_apps_folder{
                 let target=node.target().to_owned();
                 actions=actions.child(div().id("context-native-drag").px_3().py_2().rounded_md().cursor_pointer()
                     .bg(rgba(0x283c4966)).hover(|s|s.bg(rgba(0x426d7699)))
-                    .child("按住拖到其他窗口（复制/链接）")
+                    .child(self.settings.ui_text("按住拖到其他窗口（复制/链接）"))
                     .on_mouse_down(MouseButton::Left,cx.listener(move|this,_,_,cx|this.native_drag_out(target.clone(),cx))));
             }
             if shell_port::editable(node.target())&&self.settings.boolean("ShowNewFolder",true){
                 let folder=node.clone();let link=node.clone();
                 actions=actions.child(div().flex().gap_2()
-                    .child(control("context-new-folder","新建文件夹",false,cx.listener(move|this,_,window,cx|this.prepare_create_item(folder.clone(),false,window,cx))))
-                    .child(control("context-new-link","新建快捷方式",false,cx.listener(move|this,_,window,cx|this.prepare_create_item(link.clone(),true,window,cx)))));
+                    .child(control("context-new-folder",self.settings.ui_text("新建文件夹"),false,cx.listener(move|this,_,window,cx|this.prepare_create_item(folder.clone(),false,window,cx))))
+                    .child(control("context-new-link",self.settings.ui_text("新建快捷方式"),false,cx.listener(move|this,_,window,cx|this.prepare_create_item(link.clone(),true,window,cx)))));
             }
             if shell_port::editable(node.target()){
                 let n=node.clone();let d=node.clone();
                 actions=actions.child(div().flex().gap_2()
-                    .child(control("context-rename","重命名",false,cx.listener(move|this,_,window,cx|this.prepare_file_edit(n.clone(),true,window,cx))))
-                    .child(control("context-recycle","移到回收站",false,cx.listener(move|this,_,window,cx|this.prepare_file_edit(d.clone(),false,window,cx)))));
+                    .child(control("context-rename",self.settings.ui_text("重命名"),false,cx.listener(move|this,_,window,cx|this.prepare_file_edit(n.clone(),true,window,cx))))
+                    .child(control("context-recycle",self.settings.ui_text("移到回收站"),false,cx.listener(move|this,_,window,cx|this.prepare_file_edit(d.clone(),false,window,cx)))));
             }
             if self.settings.boolean("EnableJumplists",true)&&node.appid.is_some(){
-                let n=node.clone();actions=actions.child(control("context-jumps","跳转列表 ›",false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
+                let n=node.clone();actions=actions.child(control("context-jumps",self.settings.ui_text("跳转列表 ›"),false,cx.listener(move|this,_,_,cx|this.show_jumps(n.clone(),cx))));
+            }
             }
             shell=shell.child(actions);
         }
@@ -1673,7 +1715,7 @@ impl Render for Menu {
                     })));
                 }
             }
-            shell=shell.child(actions.child(control("jump-context-close","关闭",false,cx.listener(|this,_,_,cx|{this.jump_context=None;cx.notify();}))));
+            shell=shell.child(actions.child(control("jump-context-close",self.settings.ui_text("关闭"),false,cx.listener(|this,_,_,cx|{this.jump_context=None;cx.notify();}))));
         }
         if let Some(drop)=&self.pending_drop{
             let mut row=div().flex().gap_2();
@@ -1682,13 +1724,13 @@ impl Render for Menu {
             }
             shell=shell.child(div().rounded_md().p_3().bg(rgba(0x253d47ee)).flex().flex_col().gap_2()
                 .child(format!("{} 个项目 → {}",drop.paths.len(),drop.destination.display()))
-                .child(row.child(control("drop-cancel","取消",false,cx.listener(|this,_,_,cx|{this.pending_drop=None;cx.notify();})))));
+                .child(row.child(control("drop-cancel",self.settings.ui_text("取消"),false,cx.listener(|this,_,_,cx|{this.pending_drop=None;cx.notify();})))));
         }
         if let Some(power)=self.confirmation{
             shell=shell.child(div().p_3().rounded_md().bg(rgba(0x53443bee)).flex().items_center().justify_between().gap_2()
                 .child(format!("确认{}？",power_label(power))).child(div().flex().gap_2()
-                    .child(control("cancel-power","取消",false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
-                    .child(control("confirm-power","确认",true,cx.listener(move|this,_,window,cx|{
+                    .child(control("cancel-power",self.settings.ui_text("取消"),false,cx.listener(|this,_,_,cx|{this.confirmation=None;cx.notify();})))
+                    .child(control("confirm-power",self.settings.ui_text("确认"),true,cx.listener(move|this,_,window,cx|{
                         this.confirmation=None;
                         if !shell_port::power_available(power,&this.settings){this.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
                         let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
@@ -1709,17 +1751,17 @@ impl Render for Menu {
                 .on_click(cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserPictureCommand").unwrap_or_default();this.run_custom(&cmd,cx);})))
                 .child(control("user-name-command",user,false,cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserNameCommand").unwrap_or_default();this.run_custom(&cmd,cx);}))))
             .child(div().flex().gap_2()
-                .when(self.settings.boolean("StartScreenShortcut",true),|row|row.child(control("native-start","系统菜单",false,cx.listener(|this,_,_,cx|{
+                .when(self.settings.boolean("StartScreenShortcut",true),|row|row.child(control("native-start",self.settings.ui_text("系统菜单"),false,cx.listener(|this,_,_,cx|{
                     this.close_popups_from(0,cx);if let Some(h)=&this.hook{h.dismiss();}
                     if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
                 }))))
-                .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
+                .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings",self.settings.ui_text("设置"),false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
                 .when_some(layout.items.iter().find(|i|i.is_command("shutdown_box")&&layout.style==MenuStyle::Win7&&shell_port::command_available("shutdown_box",&self.settings)).cloned(),|row,item|{
                     let primary=self.primary_power();
                     row.when_some(primary,|row,power|row.child(control("footer-power-primary",power_label(power),false,cx.listener(move|this,_,window,cx|this.request_power(power,window,cx)))))
                         .when(!item.children.is_empty()||primary.is_none(),|row|row.child(control("footer-power-menu",if primary.is_some(){"›"}else{"电源"},false,cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx)))))
                 })
-                .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit","退出",false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();}))))))
+                .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit",self.settings.ui_text("退出"),false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();}))))))
     }
 }
 pub fn run(replace:bool,initial_action:Option<InstanceAction>){

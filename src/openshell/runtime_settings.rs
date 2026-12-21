@@ -100,6 +100,17 @@ impl RuntimeSettings {
         }
         super::commands::item_label(item)
     }
+    /// Fixed GPUI interface labels use data-only translations too. The
+    /// Chinese source label is a stable fallback; dynamic Shell names and
+    /// paths are not passed through this lookup.
+    pub fn ui_text(&self,label:&str)->String{
+        let key=format!("Ui.{label}");
+        if let Some(value)=self.translations.find(&key){return value.to_owned();}
+        if self.text("Language").is_some_and(|language|language.to_ascii_lowercase().starts_with("en")){
+            if let Some(value)=super::translations::english_ui(label){return value.to_owned();}
+        }
+        label.to_owned()
+    }
     pub fn boolean(&self,name:&str, fallback:bool)->bool {match self.value(name){Some(SettingValue::Bool(v))=>v,_=>fallback}}
     pub fn integer(&self,name:&str,fallback:i64)->i64 {match self.value(name){Some(SettingValue::Int(v))=>v,_=>fallback}}
     pub fn text(&self,name:&str)->Option<String> {match self.value(name){Some(SettingValue::Text(v))=>Some(v),_=>None}}

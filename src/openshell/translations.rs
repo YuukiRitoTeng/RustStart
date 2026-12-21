@@ -52,3 +52,11 @@ mod tests{
         assert_eq!(tr.find("Menu.Other"),None);
     }
 }
+
+
+/// RustStart's own strings, separate from the source project's Menu.* keys.
+pub fn english_ui(label:&str)->Option<&'static str>{
+    use std::{collections::HashMap,sync::OnceLock};
+    static EN:OnceLock<HashMap<String,String>>=OnceLock::new();
+    EN.get_or_init(||serde_json::from_str(include_str!("ui_en.json")).expect("bundled English UI translations")).get(label).map(String::as_str)
+}

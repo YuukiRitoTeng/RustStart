@@ -492,6 +492,18 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,settings:&Runtime
     true
 }
 
+/// OLE handoff is only permitted when a held drag actually leaves all of
+/// this process's menu windows. No capture or input injection is performed.
+pub fn cursor_outside_owned_menu()->bool{
+    let mut pt=POINT::default();
+    if unsafe{GetCursorPos(&mut pt)}.is_err(){return false;}
+    let hwnd=unsafe{WindowFromPoint(pt)};
+    if hwnd.0.is_null(){return true;}
+    let mut pid=0;
+    unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
+    pid!=std::process::id()
+}
+pub fn left_button_down()->bool{unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}<0}
 /// Read the OS's MenuShowDelay without changing system settings.
 pub fn system_menu_delay()->u32{
     let mut delay=400u32;

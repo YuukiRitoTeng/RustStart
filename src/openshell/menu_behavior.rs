@@ -115,3 +115,17 @@ mod timing_tests{
         assert_eq!(a.visual(a.millis),(1.,0.));
     }
 }
+
+/// MenuContainer multi-column mode; auto falls back to scrolling when the
+/// columns would not fit the monitor work area.
+pub fn program_columns(count:usize,rows:usize,column_width:f32,work_width:f32,mode:i64)->usize{
+    let wanted=count.div_ceil(rows.max(1)).max(1);
+    let fit=(work_width/column_width.max(1.)).floor().max(1.) as usize;
+    match mode{1=>wanted.min(fit).min(16),2 if wanted<=fit=>wanted.min(16),_=>1}
+}
+#[test]fn column_layout_uses_screen_space(){
+    assert_eq!(program_columns(50,20,200.,1000.,0),1);
+    assert_eq!(program_columns(50,20,200.,1000.,2),3);
+    assert_eq!(program_columns(50,20,200.,400.,2),1);
+    assert_eq!(program_columns(50,20,200.,400.,1),2);
+}

@@ -113,3 +113,16 @@ try {
 }
 if (!$NoLaunch) { Start-Process -FilePath $exe -ArgumentList '--replace-start' }
 Write-Host "Installed RustStart in $root"
+# Clean only a per-user updater staging directory after a successful install.
+# Downloads which fail validation are deliberately retained for inspection.
+if ((Split-Path -Parent $PSScriptRoot) -eq $root -and (Split-Path -Leaf $PSScriptRoot) -match '^update-[0-9]+-[0-9]+$') {
+    $dir = Get-Item -LiteralPath $PSScriptRoot -Force
+    if (($dir.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+        foreach ($file in @('ruststart.exe','ruststart.exe.sha256','install.ps1')) {
+            Remove-Item -LiteralPath (Join-Path $PSScriptRoot $file) -ErrorAction SilentlyContinue
+        }
+        if (@(Get-ChildItem -LiteralPath $PSScriptRoot -Force).Count -eq 0) {
+            Remove-Item -LiteralPath $PSScriptRoot -ErrorAction SilentlyContinue
+        }
+    }
+}

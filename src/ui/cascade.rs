@@ -41,14 +41,15 @@ impl Anchor{
 struct Spec {
     title:String,
     select_last:bool,
+    animation:Option<(Instant,menu_behavior::Animation)>,
     rows:Vec<RowAction>,
     folder:Option<(Vec<String>,Vec<MenuItem>,bool)>,
     policy:cascade::Policy,
 }
 impl Spec{
-    fn nodes(title:String,nodes:Vec<Node>)->Self{Self{title,select_last:false,rows:nodes.into_iter().map(|n|RowAction::Node(n,false)).collect(),folder:None,policy:Default::default()}}
-    fn commands(title:String,items:Vec<MenuItem>)->Self{Self{title,select_last:false,rows:command_rows(items),folder:None,policy:Default::default()}}
-    fn folder(title:String,roots:Vec<String>,items:Vec<MenuItem>,first:bool)->Self{Self{title,select_last:false,rows:Vec::new(),folder:Some((roots,items,first)),policy:Default::default()}}
+    fn nodes(title:String,nodes:Vec<Node>)->Self{Self{title,select_last:false,animation:None,rows:nodes.into_iter().map(|n|RowAction::Node(n,false)).collect(),folder:None,policy:Default::default()}}
+    fn commands(title:String,items:Vec<MenuItem>)->Self{Self{title,select_last:false,animation:None,rows:command_rows(items),folder:None,policy:Default::default()}}
+    fn folder(title:String,roots:Vec<String>,items:Vec<MenuItem>,first:bool)->Self{Self{title,select_last:false,animation:None,rows:Vec::new(),folder:Some((roots,items,first)),policy:Default::default()}}
 }
 fn command_rows(items:Vec<MenuItem>)->Vec<RowAction>{
     items.into_iter().flat_map(|item|{
@@ -83,7 +84,7 @@ struct Popup {
     root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,
     settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,
     skin_image:crate::skin_port::BitmapCache,
-    title:String,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,
+    title:String,animation:Option<(Instant,menu_behavior::Animation)>,hover_tip:Option<String>,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,
     anchors:HashMap<usize,(FocusHandle,ScrollAnchor)>,selected:Option<usize>,hover:Option<usize>,hover_epoch:u64,loading:bool,error:Option<String>,
     _registration:Option<Registration>,
 }
@@ -108,6 +109,14 @@ fn expandable(row:&RowAction,settings:&RuntimeSettings)->bool{
             }
         }
         _=>false,
+    }
+}
+fn row_tip(row:&RowAction)->(Option<String>,bool){
+    match row{
+        RowAction::Node(n,_)=>(Some(n.target().to_owned()),n.folder()),
+        RowAction::Command(i)=>(i.tip.clone().filter(|s|!s.is_empty()&&!s.starts_with('$')),false),
+        RowAction::Search(e)=>(Some(e.target.clone()),false),
+        RowAction::Jump(_)=>(None,false),
     }
 }
 fn key(row:&RowAction)->String{
@@ -163,7 +172,7 @@ impl Popup{
                 });
             }).detach();
         }else{apply_policy(&mut spec.rows,policy,&settings,None);}
-        Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,rows:spec.rows,focus,scroll:ScrollHandle::new(),
+        Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,animation:spec.animation,hover_tip:None,rows:spec.rows,focus,scroll:ScrollHandle::new(),
             anchors:HashMap::new(),selected,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window,accessibility)}
     }
     fn emit(&self,event:Event,window:&Window,cx:&mut Context<Self>){
@@ -178,9 +187,21 @@ impl Popup{
         });
     }
     fn hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
-        if !over{if self.hover==Some(index){self.hover=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);}return;}
+        if !over{if self.hover==Some(index){self.hover=None;self.hover_tip=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);cx.notify();}return;}
         self.selected=Some(index);self.hover=Some(index);self.hover_epoch=self.hover_epoch.wrapping_add(1);
-        let epoch=self.hover_epoch;
+        let epoch=self.hover_epoch;self.hover_tip=None;
+        if let Some(action)=self.rows.get(index){
+            let (tip,folder)=row_tip(action);
+            if let (Some(tip),Some((show,hide)))=(tip,menu_behavior::infotip_delay(&self.settings,folder)){
+                let executor=cx.background_executor().clone();
+                cx.spawn_in(window,async move|this,cx|{
+                    executor.timer(Duration::from_millis(show)).await;
+                    let _=this.update_in(cx,|this,_,cx|{if this.hover_epoch==epoch{this.hover_tip=Some(tip);cx.notify();}});
+                    executor.timer(Duration::from_millis(hide)).await;
+                    let _=this.update_in(cx,|this,_,cx|{if this.hover_epoch==epoch{this.hover_tip=None;cx.notify();}});
+                }).detach();
+            }
+        }
         let delay=menu_behavior::hover_delay(&self.settings,hooks::system_menu_delay(),false,self.rows.get(index).is_some_and(|r|matches!(r,RowAction::Command(i) if i.has_flag("SPLIT"))));
         let timer=cx.background_executor().timer(Duration::from_millis(delay));
         cx.spawn_in(window,async move|this,cx|{
@@ -258,7 +279,7 @@ impl Render for Popup{
             let label=match action{RowAction::Node(n,_)=>n.name().to_owned(),RowAction::Command(i)=>navigation::display_label(&self.settings.item_label(i)),RowAction::Search(e)=>e.name.clone(),RowAction::Jump(e)=>e.label.clone()};
             let action=action.clone();let over=expandable(&action,&self.settings);
             let (focus,anchor)=self.anchors.entry(index).or_insert_with(||(cx.focus_handle().tab_stop(true),ScrollAnchor::for_handle(self.scroll.clone()))).clone();
-            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::Button).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()
+            let mut row=div().id(SharedString::from(format!("popup-row-{index}"))).anchor_scroll(Some(anchor)).track_focus(&focus).role(Role::MenuItem).aria_label(label.clone()).flex().items_center().gap_2().w_full().min_h(px(if self.theme.touch{44.}else{30.})).px_2().py_1().rounded_md().cursor_pointer()
                 .when(self.selected==Some(index),|d|d.bg(rgb(selection)).text_color(rgb(selection_text))).hover(move|d|d.bg(rgb(selection)).text_color(rgb(selection_text)))
                 .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_row(index,*hover,window,cx)))
                 .on_click(cx.listener({let action=action.clone();move|this,_,window,cx|{this.hover_epoch=this.hover_epoch.wrapping_add(1);this.selected=Some(index);if let RowAction::Node(n,_) = &action{
@@ -300,9 +321,14 @@ impl Render for Popup{
         rows=rows.child(column);
         let opacity=menu_behavior::opacity(&self.settings);
         let background=self.skin_image.get(self.theme.submenu_bitmap.as_ref(),window,None);
-        let mut popup=div().relative().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
+        let (alpha,dy)=if let Some((start,a))=self.animation{
+            let elapsed=start.elapsed().as_millis() as u64;
+            if elapsed<a.millis{window.request_animation_frame();a.visual(elapsed)}else{self.animation=None;(1.,0.)}
+        }else{(1.,0.)};
+        let mut popup=div().relative().top(px(dy)).opacity(alpha).overflow_hidden().id("cascade-popup").track_focus(&self.focus).size_full().p_2().rounded_lg().bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.submenu)<<8)|opacity})).text_color(rgb(self.theme.submenu_text))
             .flex().flex_col().gap_1();
         if let Some(image)=background{popup=popup.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
+        if let Some(tip)=&self.hover_tip{popup=popup.child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).p_2().rounded_md().bg(rgba(0x16252ef8)).text_color(rgb(0xeaf4f5)).text_xs().child(tip.clone()));}
         popup.child(div().text_sm().px_2().py_1().child(self.title.clone()))
             .when_some(self.theme.font.clone(),|d,font|d.font_family(font))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.keyboard(event,window,cx))).child(rows)
@@ -337,7 +363,7 @@ impl Menu {
     }
     pub(super) fn close_popups_from(&mut self,depth:usize,cx:&mut Context<Self>){
         self.popup_epoch=self.popup_epoch.wrapping_add(1);
-        if depth==0{self.root_hover=None;self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
+        if depth==0{self.root_hover=None;self.hover_tip=None;self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
         if depth>=self.popups.len(){return;}
         for entry in self.popups.drain(depth..).rev(){let _=entry.handle.update(cx,|_,window,_|window.remove_window());}
     }
@@ -348,7 +374,9 @@ impl Menu {
             if !hover{let _=existing.handle.update(cx,|_,window,_|window.activate_window());}
             return;
         }
+        let replaced=self.popups.get(depth).is_some();
         self.close_popups_from(depth,cx);let epoch=self.popup_epoch;
+        if !replaced||self.settings.boolean("SubMenuAnimationAlways",false){spec.animation=hooks::menu_animation(&self.settings,true).map(|a|(Instant::now(),a));}
         let columns=row_columns(&spec.rows).last().copied().unwrap_or(0)+1;
         let height=if spec.folder.is_some(){480.}else{((spec.rows.len().div_ceil(columns))as f32*34.+44.).clamp(116.,580.)};
         spec.select_last=!hover&&self.settings.boolean("SelectLastShutdown",false)&&matches!(action,RowAction::Command(i) if i.is_command("shutdown_box"));
@@ -393,10 +421,20 @@ impl Menu {
         if self.context.is_some()||self.confirmation.is_some()||self.pending_drop.is_some()||self.jump_context.is_some(){return;}
         let key=key(&action);
         if !over{
-            if self.root_hover.as_ref()==Some(&key){self.root_hover=None;self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
+            if self.root_hover.as_ref()==Some(&key){self.root_hover=None;self.hover_tip=None;cx.notify();self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);}
             return;
         }
-        self.root_hover=Some(key);self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);let epoch=self.root_hover_epoch;
+        self.root_hover=Some(key);self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);let epoch=self.root_hover_epoch;self.hover_tip=None;cx.notify();
+        let (tip,folder)=row_tip(&action);
+        if let (Some(tip),Some((show,hide)))=(tip,menu_behavior::infotip_delay(&self.settings,folder)){
+            let executor=cx.background_executor().clone();
+            cx.spawn_in(window,async move|this,cx|{
+                executor.timer(Duration::from_millis(show)).await;
+                let _=this.update_in(cx,|this,_,cx|{if this.root_hover_epoch==epoch{this.hover_tip=Some(tip);cx.notify();}});
+                executor.timer(Duration::from_millis(hide)).await;
+                let _=this.update_in(cx,|this,_,cx|{if this.root_hover_epoch==epoch{this.hover_tip=None;cx.notify();}});
+            }).detach();
+        }
         let inline_programs=matches!(&action,RowAction::Command(i) if i.is_command("programs"))&&self.settings.style()==MenuStyle::Win7&&self.settings.integer("ProgramsStyle",1)==1;
         if self.popups.is_empty()&&!expandable(&action,&self.settings)&&!inline_programs{return;}
         let delay=menu_behavior::hover_delay(&self.settings,hooks::system_menu_delay(),inline_programs,matches!(&action,RowAction::Command(i) if i.has_flag("SPLIT")));

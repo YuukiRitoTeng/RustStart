@@ -14,12 +14,12 @@ pub fn hover_delay(settings:&RuntimeSettings,system_delay:u32,programs:bool,spli
     (if main==0&&(programs||split){100}else{main} * ratio.clamp(0,1000)/100).clamp(0,5000) as u64
 }
 pub fn root_size(settings:&RuntimeSettings,font:f32)->(i32,i32){
-    let char_width=(font*0.55).clamp(5.,20.);
+    let char_width=(font*0.65).clamp(5.,20.);
     let classic_width=(settings.integer("MaxMainMenuWidth",60).clamp(20,180) as f32*char_width+72.).round() as i32;
     let width=match settings.style(){
         MenuStyle::Classic1=>classic_width,
         MenuStyle::Classic2=>classic_width+244,
-        MenuStyle::Win7=>(settings.integer("ProgramsWidth",40).max(settings.integer("JumplistWidth",40)).clamp(20,160) as f32*char_width+360.).round() as i32,
+        MenuStyle::Win7=>(settings.integer("ProgramsWidth",40).max(settings.integer("JumplistWidth",40)).clamp(20,160) as f32*char_width+388.).round() as i32,
     };
     let height=if settings.style()==MenuStyle::Win7{(settings.integer("MinMainHeight",20).clamp(8,80) as f32*(font+9.)+160.).round() as i32}else{640};
     (width.clamp(360,1600),height.clamp(320,1800))
@@ -66,5 +66,52 @@ mod tests{
         let (w,h)=root_size(&s,14.);
         assert!((360..=1600).contains(&w)&&(320..=1800).contains(&h));
         assert!((180. ..=1000.).contains(&submenu_width(&s,14.)));
+    }
+}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AnimationKind{Fade,Slide}
+#[derive(Debug,Clone,Copy)]
+pub struct Animation{pub kind:AnimationKind,pub millis:u64}
+impl Animation{
+    pub fn visual(self,elapsed:u64)->(f32,f32){
+        let t=(elapsed as f32/self.millis.max(1) as f32).clamp(0.,1.);
+        let progress=1.-(1.-t).powi(3);
+        match self.kind{AnimationKind::Fade=>(progress,0.),AnimationKind::Slide=>(1.,16.*(1.-progress))}
+    }
+}
+pub fn animation(settings:&RuntimeSettings,submenu:bool,system:Option<AnimationKind>,random:bool)->Option<Animation>{
+    let (key,speed)=if submenu{("SubMenuAnimation","SubMenuAnimationSpeed")}else{("MainMenuAnimation","MainMenuAnimationSpeed")};
+    let kind=match settings.integer(key,-1){
+        -1=>system?,0=>return None,1=>AnimationKind::Fade,2=>AnimationKind::Slide,
+        3=>if random{AnimationKind::Fade}else{AnimationKind::Slide},_=>return None,
+    };
+    let millis=settings.integer(speed,200).clamp(0,2000) as u64;
+    (millis>0).then_some(Animation{kind,millis})
+}
+/// The source parses "show,hide" in milliseconds; zero hide disables tips.
+pub fn infotip_delay(settings:&RuntimeSettings,folder:bool)->Option<(u64,u64)>{
+    let fallback=if folder{(0,0)}else{(400,4000)};
+    let key=if folder{"FolderInfotipDelay"}else{"InfotipDelay"};
+    let text=settings.text(key).unwrap_or_default();
+    let mut times=text.split(|c:char|c==','||c.is_whitespace()).filter(|s|!s.is_empty());
+    let mut get=|default:u64|times.next().and_then(|s|s.parse::<u64>().ok()).unwrap_or(default).min(30000);
+    let show=get(fallback.0);let hide=get(fallback.1);
+    (hide>0).then_some((show,hide))
+}
+#[cfg(test)]
+mod timing_tests{
+    use super::*;
+    use crate::openshell::runtime_settings::SettingValue;
+    #[test]fn animation_and_tip_timing(){
+        let mut s=RuntimeSettings::default();
+        assert_eq!(infotip_delay(&s,false),Some((400,4000)));
+        assert_eq!(infotip_delay(&s,true),None);
+        s.set("InfotipDelay",SettingValue::Text("100,900".into())).unwrap();
+        assert_eq!(infotip_delay(&s,false),Some((100,900)));
+        s.set("MainMenuAnimation",SettingValue::Int(2)).unwrap();
+        let a=animation(&s,false,None,false).unwrap();
+        assert_eq!(a.visual(0),(1.,16.));
+        assert_eq!(a.visual(a.millis),(1.,0.));
     }
 }

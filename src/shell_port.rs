@@ -600,7 +600,7 @@ pub fn execute_power(power:ruststart::openshell::commands::PowerCommand,owner:Op
     match power{
         Lock=>platform::Power::Lock.execute(),Sleep=>platform::Power::Sleep.execute(),
         LogOff=>platform::Power::SignOut.execute(),Restart=>platform::Power::Restart.execute(),
-        Shutdown=>if settings.boolean("HybridShutdown",true)&&!windows_update_pending(){
+        Shutdown=>if settings.boolean("HybridShutdown",true)&&(!settings.boolean("CheckWinUpdates",true)||!windows_update_pending()){
             let root=std::env::var_os("SystemRoot").ok_or("找不到 Windows 系统目录")?;
             std::process::Command::new(PathBuf::from(root).join("System32/shutdown.exe")).args(["/s","/hybrid","/t","0"]).spawn().map(|_|()).map_err(|e|e.to_string())
         }else{platform::Power::Shutdown.execute()},Hibernate=>platform::hibernate(),

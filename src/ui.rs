@@ -55,6 +55,8 @@ struct Menu {
     skin_dpi:u32,
     skin_image:crate::skin_port::BitmapCache,
     glass_state:Option<bool>,
+    animation:Option<(Instant,menu_behavior::Animation)>,
+    hover_tip:Option<String>,
     save_allowed:bool,
     catalog:Catalog,
     page:Page,
@@ -148,7 +150,7 @@ impl Menu{
         }else{(None,None)};
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
-        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
+        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,jump_context:None,pending_drop:None,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
@@ -202,6 +204,8 @@ impl Menu{
                     let (width,height)=menu_behavior::root_size(&self.settings,self.theme.font_size.unwrap_or(14.));
                     let scale=window.scale_factor().max(0.1);
                     if hooks::toggle_own_window(h.hwnd(),anchor,&self.settings,((width as f32*scale).round() as i32,(height as f32*scale).round() as i32)){
+                        self.animation=hooks::menu_animation(&self.settings,false).map(|a|(Instant::now(),a));
+                        self.hover_tip=None;
                         crate::menu_sound::play(&self.settings,"SoundMain");
                         diagnostics::event(self.settings.log_categories,diagnostics::OPEN,"open",1);
                         self.update_theme();
@@ -261,6 +265,19 @@ impl Menu{
                     Ok(None)=>{this.update_available=None;if manual{this.update_status=Some("当前没有更高正式版本".into());}},
                     Err(e)=>if manual{this.update_status=Some(format!("检查更新失败：{e}"));},
                 }
+                cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    fn install_update(&mut self,cx:&mut Context<Self>){
+        if self.update_checking{return;}
+        let Some(update)=self.update_available.clone().filter(|u|u.installable)else{return;};
+        self.update_checking=true;self.update_status=Some("正在下载正式版本，安装程序将验证 SHA-256 并保留回退版本…".into());
+        let task=cx.background_spawn(async move{crate::update_port::install(update)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;let _=this.update(cx,|this,cx|{
+                this.update_checking=false;
+                this.update_status=Some(match result{Ok(())=>"安装程序已启动，完成后将重启 RustStart".into(),Err(e)=>format!("更新失败：{e}")});
                 cx.notify();
             });
         }).detach();cx.notify();
@@ -411,13 +428,16 @@ impl Menu{
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
+        if self.settings.style()==MenuStyle::Win7&&self.settings.boolean("MainMenuAnimate",true)&&matches!(page,Page::Home|Page::Programs|Page::Apps|Page::Jumps(..)){self.animation=hooks::menu_animation(&self.settings,false).map(|a|(Instant::now(),a));}
         if matches!(page,Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_,_,_)|Page::Commands(_,_)|Page::Jumps(_,_)){crate::menu_sound::play(&self.settings,"SoundPopup");}
         self.folder_ticket=self.folder_ticket.wrapping_add(1);
         self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;self.selected=0;cx.notify();
     }
     fn back(&mut self,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
-        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
+        self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);
+        if self.settings.style()==MenuStyle::Win7&&self.settings.boolean("MainMenuAnimate",true)&&matches!(self.page,Page::Home|Page::Programs|Page::Apps|Page::Jumps(..)){self.animation=hooks::menu_animation(&self.settings,false).map(|a|(Instant::now(),a));}
+        self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;cx.notify();
     }
     fn run_custom(&mut self,command:&str,cx:&mut Context<Self>){
         if command.trim().is_empty(){return;}
@@ -526,6 +546,7 @@ impl Menu{
         if node.folder(){self.load_folder(node.name().into(),node.roots(),Vec::new(),false,cx)}else{self.launch(node.target(),None,false,cx)}
     }
     fn open_folder_target(&mut self,node:&Node,cx:&mut Context<Self>){
+        if !self.settings.boolean("EnableExplorer",true){return;}
         let target=if self.settings.boolean("OpenTruePath",true){node.folder_target.as_deref().unwrap_or(node.target())}else{node.target()};
         self.launch(target,None,false,cx);
     }
@@ -928,7 +949,7 @@ impl Menu{
         let expanded=tree&&self.tree_expanded(node);
         let id=format!("{id}-{}",node.target());
         let (focus,anchor)=self.row_focus(&id,0,RowAction::Node(node.clone(),pinned),cx);
-        let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
+        let mut row=div().id(SharedString::from(id)).role(if tree{Role::TreeItem}else{Role::MenuItem}).aria_label(display_name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).rounded_lg().cursor_pointer().hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text)))
             .on_click(cx.listener(move|this,_,window,cx|if tree&&n.folder(){this.toggle_tree(&n,cx);}else{if n.folder()&&!n.item.is_apps_folder&&this.settings.boolean("SingleClickFolders",false){
                     this.open_folder_target(&n,cx);
                 }else{this.activate_root_row(RowAction::Node(n.clone(),pinned),window,cx);}}));
@@ -995,7 +1016,7 @@ impl Menu{
                     .into_any_element();
             }
         }
-        div().id(SharedString::from(id)).role(Role::Button).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
+        div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).rounded_md().px_3().py_2().flex().items_center().justify_between().gap_2().cursor_pointer()
             .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().text_sm().child(label)).when(submenu,|s|s.child("›"))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
@@ -1105,6 +1126,8 @@ impl Menu{
             ("SelectLastShutdown","打开电源菜单时选中末项"),("HybridShutdown","允许混合关机"),
             ("ShowNextToTaskbar","与任务栏保留间距"),("AlignToWorkArea","对齐屏幕工作区域"),
             ("ReportSkinErrors","报告皮肤解析错误"),("GlassOverride","使用自定义玻璃颜色"),
+            ("SubMenuAnimationAlways","每次展开子菜单均播放动画"),("MainMenuAnimate","菜单页面切换动画"),("EnableExplorer","允许从菜单打开文件夹"),
+            ("CheckWinUpdates","检测待重启的 Windows 更新"),("StartScreenShortcut","显示原生开始菜单入口"),
         ]{
             if !self.settings.enabled(key){continue;}
             let enabled=self.settings.boolean(key,false);
@@ -1117,7 +1140,9 @@ impl Menu{
             ("MaxMainMenuWidth","经典主菜单宽度上限（字符）"),("MaxMenuWidth","子菜单宽度上限（字符）"),
             ("HorizontalMenuOffset","水平偏移"),("VerticalMenuOffset","垂直偏移"),
             ("GlassColor","玻璃颜色（COLORREF，十进制）"),("GlassIntensity","玻璃色度（%）"),("GlassBlending","玻璃混合（%）"),
-            ("UserPicturePath","自定义头像图片路径"),
+            ("UserPicturePath","自定义头像图片路径"),("MenuCaption","经典菜单标题"),
+            ("InfotipDelay","项目提示显示/隐藏延时（毫秒，逗号分隔）"),("FolderInfotipDelay","文件夹提示显示/隐藏延时（毫秒，逗号分隔）"),
+            ("MainMenuAnimationSpeed","主菜单动画时长（毫秒）"),("SubMenuAnimationSpeed","子菜单动画时长（毫秒）"),
         ]{
             if !self.settings.enabled(key){continue;}
             let value=match self.settings.value(key){Some(SettingValue::Int(v))=>v.to_string(),Some(SettingValue::Text(v))=>v,_=>continue};
@@ -1129,6 +1154,13 @@ impl Menu{
                     this.navigate(Page::EditSetting(key.into(),label.into(),input),cx);
                 })))
                 .child(control(format!("advanced-reset-{key}"),"默认",false,cx.listener(move|this,_,_,cx|{this.settings.reset(key);this.update_theme();this.persist();cx.notify();}))));
+        }
+        for (key,label) in [("MainMenuAnimation","主菜单动画"),("SubMenuAnimation","子菜单动画")]{
+            let mut choices=div().flex().flex_wrap().gap_1();
+            for (value,name) in [(-1,"系统"),(0,"不播放"),(1,"淡入"),(2,"滑入"),(3,"随机")]{
+                choices=choices.child(control(format!("{key}-{value}"),name,self.settings.integer(key,-1)==value,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int(value),cx))));
+            }
+            panel=panel.child(div().child(label)).child(choices);
         }
         if self.settings.enabled("JumplistKeys"){
             let mut row=div().flex().gap_1().flex_wrap();
@@ -1282,7 +1314,9 @@ impl Menu{
                 .child(control("check-updates","检查更新",false,cx.listener(|this,_,_,cx|this.check_updates(true,cx)))))
             .when_some(self.update_status.clone(),|d,status|d.child(status))
             .when_some(self.update_available.as_ref().map(|u|u.url.clone()),|d,url|
-                d.child(control("download-update","打开正式版本页面",false,cx.listener(move|this,_,_,cx|this.launch(&url,None,false,cx)))));
+                d.child(control("download-update","打开正式版本页面",false,cx.listener(move|this,_,_,cx|this.launch(&url,None,false,cx)))))
+            .when(!self.update_checking&&self.update_available.as_ref().is_some_and(|u|u.installable)&&crate::update_port::installable_here(),|d|
+                d.child(control("install-update","下载、校验并安装更新（将重启 RustStart）",true,cx.listener(|this,_,_,cx|this.install_update(cx)))));
         let logging=self.settings.log_categories!=0;
         panel=panel.child(div().text_lg().child("诊断")).child(div().flex().items_center().gap_2()
             .child(control("diagnostic-toggle",if logging{"停止诊断记录"}else{"开启诊断记录"},logging,cx.listener(move|this,_,_,cx|{
@@ -1558,11 +1592,20 @@ impl Render for Menu {
             else{self.theme.main_bitmap.as_ref()};
         let secondary_width=(layout.style!=MenuStyle::Classic1).then_some(214.+self.theme.padding[2]as f32+16.);
         let background=self.skin_image.get(bitmap,window,secondary_width);
-        let mut shell=div().relative().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
+        let (animation_opacity,animation_y)=if let Some((start,a))=self.animation{
+            let elapsed=start.elapsed().as_millis() as u64;
+            if elapsed<a.millis{window.request_animation_frame();a.visual(elapsed)}else{self.animation=None;(1.,0.)}
+        }else{(1.,0.)};
+        let mut shell=div().relative().top(px(animation_y)).opacity(animation_opacity).overflow_hidden().id("ruststart-menu").track_focus(&self.menu_focus).size_full().flex().flex_col().gap_3().pl(px(self.theme.padding[0]as f32)).pt(px(self.theme.padding[1]as f32)).pr(px(self.theme.padding[2]as f32)).pb(px(self.theme.padding[3]as f32)).rounded_xl()
             .bg(rgba(if background.is_some(){0}else{(menu_behavior::glass_color(&self.settings,self.theme.main)<<8)|opacity})).text_color(rgb(self.theme.text))
             .when_some(self.theme.font.clone(),|s,font|s.font_family(font)).when_some(self.theme.font_size,|s,size|s.text_size(px(size)))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.handle_menu_key(event,window,cx)));
         if let Some(image)=background{shell=shell.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
+        if self.settings.style()!=MenuStyle::Win7&&matches!(self.page,Page::Home){
+            if let Some(caption)=self.settings.text("MenuCaption").filter(|s|!s.trim().is_empty()){
+                shell=shell.child(div().text_lg().child(caption));
+            }
+        }
         if !searching&&!matches!(self.page,Page::Home)&&!self.inline_programs(){
             shell=shell.child(div().flex().items_center().gap_3().child(control("back","‹ 返回",false,cx.listener(|this,_,_,cx|this.back(cx)))).child(div().text_lg().child(self.page.title())));
         }
@@ -1653,6 +1696,9 @@ impl Render for Menu {
                         cx.notify();
                     })))));
         }
+        if let Some(tip)=&self.hover_tip{
+            shell=shell.child(div().absolute().bottom(px(48.)).left(px(12.)).right(px(12.)).px_3().py_2().rounded_md().bg(rgba(0x16252ef8)).text_color(rgb(0xeaf4f5)).text_xs().child(tip.clone()));
+        }
         if let Some(warning)=self.catalog.warnings.first(){shell=shell.child(div().text_xs().text_color(rgb(0xc4ada0)).child(warning.clone()));}
         if let Some(error)=&self.error{shell=shell.child(div().text_sm().text_color(rgb(0xffb6a5)).child(error.clone()));}
         if let Some(status)=&self.hook_status{shell=shell.child(div().text_xs().text_color(rgb(0xb6cbd2)).child(status.clone()));}
@@ -1663,10 +1709,10 @@ impl Render for Menu {
                 .on_click(cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserPictureCommand").unwrap_or_default();this.run_custom(&cmd,cx);})))
                 .child(control("user-name-command",user,false,cx.listener(|this,_,_,cx|{let cmd=this.settings.text("UserNameCommand").unwrap_or_default();this.run_custom(&cmd,cx);}))))
             .child(div().flex().gap_2()
-                .child(control("native-start","系统菜单",false,cx.listener(|this,_,_,cx|{
+                .when(self.settings.boolean("StartScreenShortcut",true),|row|row.child(control("native-start","系统菜单",false,cx.listener(|this,_,_,cx|{
                     this.close_popups_from(0,cx);if let Some(h)=&this.hook{h.dismiss();}
                     if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
-                })))
+                }))))
                 .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("footer-settings","设置",false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
                 .when_some(layout.items.iter().find(|i|i.is_command("shutdown_box")&&layout.style==MenuStyle::Win7&&shell_port::command_available("shutdown_box",&self.settings)).cloned(),|row,item|{
                     let primary=self.primary_power();

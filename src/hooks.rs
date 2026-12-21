@@ -498,6 +498,18 @@ pub fn system_menu_delay()->u32{
     unsafe{let _=SystemParametersInfoW(SPI_GETMENUSHOWDELAY,0,Some((&mut delay as *mut u32).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));}
     delay
 }
+pub fn menu_animation(settings:&RuntimeSettings,submenu:bool)->Option<ruststart::openshell::menu_behavior::Animation>{
+    use ruststart::openshell::menu_behavior::{self,AnimationKind};
+    let mut enabled=BOOL(0);let mut fade=BOOL(0);
+    unsafe{
+        let _=SystemParametersInfoW(SPI_GETMENUANIMATION,0,Some((&mut enabled as *mut BOOL).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+        let _=SystemParametersInfoW(SPI_GETMENUFADE,0,Some((&mut fade as *mut BOOL).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0));
+    }
+    // Respect the system's reduced-motion preference even for explicit modes.
+    if !enabled.as_bool(){return None;}
+    let random=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).is_ok_and(|t|t.subsec_nanos()%2==0);
+    menu_behavior::animation(settings,submenu,Some(if fade.as_bool(){AnimationKind::Fade}else{AnimationKind::Slide}),random)
+}
 /// Explicit user fallback: inject only a marked left Win tap. Our own hook
 /// bypasses these events and it never changes global keyboard configuration.
 pub fn hotkey_released(vk:u8)->bool{!modifier_down()&&!win_down()&&(unsafe{GetAsyncKeyState(i32::from(vk))})>=0}

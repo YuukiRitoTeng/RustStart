@@ -209,6 +209,11 @@ impl Popup{
             }
         }).detach();
     }
+    fn drag_hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
+        if (over&&self.hover!=Some(index))||(!over&&self.hover==Some(index)){
+            self.hover_row(index,over,window,cx);
+        }
+    }
     fn hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
         if !over{if self.hover==Some(index){self.hover=None;self.hover_tip=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);cx.notify();}return;}
         if self.settings.boolean("EnableTouch",true)&&window.last_input_was_touch(){return;}
@@ -332,13 +337,22 @@ impl Render for Popup{
                 }
                 if self.settings.boolean("EnableDragDrop",true)&&!n.item.is_apps_folder{
                     let drag=DragItem{node:n.clone(),pinned:*pinned};
-                    let target=n.target().to_owned();
                     row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())))
-                        .on_drag_move::<DragItem>(cx.listener(move|this,_,window,cx|{
-                            if hooks::left_button_down()&&hooks::cursor_outside_owned_menu()&&cx.stop_active_drag(window){
-                                this.emit(Event::NativeDrag(target.clone()),window,cx);
+                        .on_drag_move::<DragItem>(cx.listener(move|this,event:&DragMoveEvent<DragItem>,window,cx|{
+                            if hooks::left_button_down()&&hooks::cursor_outside_owned_menu(){
+                                if let Some(drag)=event.dragged_item().downcast_ref::<DragItem>(){
+                                    let target=drag.node.target().to_owned();
+                                    if cx.stop_active_drag(window){this.emit(Event::NativeDrag(target),window,cx);}
+                                }
                             }
                         }));
+                    if n.folder(){
+                        row=row.on_drag_move::<DragItem>(cx.listener(move|this,event:&DragMoveEvent<DragItem>,window,cx|{
+                            this.drag_hover_row(index,event.bounds.contains(&event.event.position),window,cx);
+                        })).on_drag_move::<ExternalPaths>(cx.listener(move|this,event:&DragMoveEvent<ExternalPaths>,window,cx|{
+                            this.drag_hover_row(index,event.bounds.contains(&event.event.position),window,cx);
+                        }));
+                    }
                     if n.folder()&&std::path::Path::new(n.target()).is_dir(){
                         let destination=std::path::PathBuf::from(n.target());let internal=destination.clone();
                         row=row.on_drop(cx.listener(move|this,drag:&ExternalPaths,window,cx|{
@@ -491,6 +505,10 @@ impl Menu {
     pub(super) fn activate_root_row(&mut self,action:RowAction,window:&mut Window,cx:&mut Context<Self>){
         self.root_hover_epoch=self.root_hover_epoch.wrapping_add(1);
         self.activate_from(action,Anchor::capture(window,cx),0,window,false,cx);
+    }
+    pub(super) fn drag_hover_root(&mut self,action:RowAction,over:bool,window:&mut Window,cx:&mut Context<Self>){
+        let matches=self.root_hover.as_ref()==Some(&key(&action));
+        if (over&&!matches)||(!over&&matches){self.hover_root_row(action,over,window,cx);}
     }
     pub(super) fn hover_root_row(&mut self,action:RowAction,over:bool,window:&mut Window,cx:&mut Context<Self>){
         if self.context.is_some()||self.confirmation.is_some()||self.pending_drop.is_some()||self.jump_context.is_some(){return;}

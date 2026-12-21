@@ -1038,13 +1038,27 @@ impl Menu{
             row=row.on_mouse_down(MouseButton::Right,cx.listener(move|this,_,_,cx|{this.close_popups_from(0,cx);this.context=Some((ctx_node.clone(),pinned));this.context_expanded=None;cx.notify();}));
         }
         if self.settings.boolean("EnableDragDrop",true)&&!node.item.is_apps_folder{
-            let drag=DragItem{node:node.clone(),pinned};let target=node.target().to_owned();
+            let drag=DragItem{node:node.clone(),pinned};
             row=row.on_drag(drag,|value,_,_,cx|cx.new(|_|DragLabel(value.node.name().into())))
-                .on_drag_move::<DragItem>(cx.listener(move|this,_,window,cx|{
-                    if !this.native_dragging&&hooks::left_button_down()&&hooks::cursor_outside_owned_menu()&&cx.stop_active_drag(window){
-                        this.native_drag_out(target.clone(),cx);
+                .on_drag_move::<DragItem>(cx.listener(move|this,event:&DragMoveEvent<DragItem>,window,cx|{
+                    if !this.native_dragging&&hooks::left_button_down()&&hooks::cursor_outside_owned_menu(){
+                        if let Some(drag)=event.dragged_item().downcast_ref::<DragItem>(){
+                            let target=drag.node.target().to_owned();
+                            if cx.stop_active_drag(window){this.native_drag_out(target,cx);}
+                        }
                     }
                 }));
+            if folder&&!tree{
+                let internal_hover=node.clone();let external_hover=node.clone();
+                row=row.on_drag_move::<DragItem>(cx.listener(move|this,event:&DragMoveEvent<DragItem>,window,cx|{
+                    let action=RowAction::Node(internal_hover.clone(),pinned);
+                    let over=event.bounds.contains(&event.event.position);
+                    this.drag_hover_root(action,over,window,cx);
+                })).on_drag_move::<ExternalPaths>(cx.listener(move|this,event:&DragMoveEvent<ExternalPaths>,window,cx|{
+                    let action=RowAction::Node(external_hover.clone(),pinned);
+                    this.drag_hover_root(action,event.bounds.contains(&event.event.position),window,cx);
+                }));
+            }
             if pinned {
                 let hash=node.item.name_hash();
                 row=row.on_drop(cx.listener(move|this,drag:&DragItem,_,cx|this.reorder(drag,hash,cx)));
@@ -1114,7 +1128,7 @@ impl Menu{
         let text=editor.read(cx).value().to_string();
         let mut panel=div().flex().flex_col().gap_2().child(div().text_lg().child(self.settings.ui_text("菜单项目列表")));
         for (n,row) in menu_editor::rows(style,&text).into_iter().enumerate(){
-            let label=if row.label==row.command{self.settings.ui_text(commands::command_label(&row.command))}else{row.label.clone()};
+            let label=if row.label==row.command||row.label.starts_with('$'){self.settings.ui_text(commands::command_label(&row.command))}else{row.label.clone()};
             let mut line=div().flex().items_center().gap_1().pl(px((row.depth*12)as f32)).child(div().flex_1().overflow_hidden().text_sm().child(label));
             let mut actions=Vec::new();
             if row.index>0{actions.push((Action::Up,"↑"));}

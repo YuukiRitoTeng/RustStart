@@ -45,6 +45,7 @@ impl RowAction {
 struct RowFocus {
     id:String, column:usize, focus:FocusHandle, anchor:ScrollAnchor, action:RowAction,
 }
+struct MenuItemEdit{row:ruststart::openshell::menu_editor::Row,fields:Vec<Entity<InputState>>}
 struct Menu {
     search:Entity<InputState>,
     menu_focus:FocusHandle,
@@ -78,6 +79,8 @@ struct Menu {
     settings_dialog:bool,
     settings_old_rect:Option<windows::Win32::Foundation::RECT>,
     settings_snapshot:Option<RuntimeSettings>,
+    menu_item_edit:Option<MenuItemEdit>,
+    menu_raw_visible:bool,
     context_expanded:Option<String>,
     jump_context:Option<JumpEntry>,
     pending_drop:Option<PendingDrop>,
@@ -201,7 +204,7 @@ impl Menu{
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
         let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),scroll_epoch:0,rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),icon_queue:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
-            context:None,root_context:false,settings_tab:"MenuStyleGroup",settings_all:false,settings_query,settings_dialog:false,settings_old_rect:None,settings_snapshot:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),autocomplete_preview:None,
+            context:None,root_context:false,settings_tab:"MenuStyleGroup",settings_all:false,settings_query,settings_dialog:false,settings_old_rect:None,settings_snapshot:None,menu_item_edit:None,menu_raw_visible:false,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),autocomplete_cache:Default::default(),autocomplete_preview:None,
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,windows_updates_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub,settings_sub]};
         this.restart_watch(cx);this.refresh(cx);this.check_windows_updates(cx);
         if this.settings.boolean("Update",true){this.check_updates(false,cx);}
@@ -524,6 +527,7 @@ impl Menu{
         }).detach();
     }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
+        self.menu_item_edit=None;self.menu_raw_visible=false;
         if matches!(page,Page::Settings)&&self.settings_snapshot.is_none(){self.settings_snapshot=Some(self.settings.clone());}
         self.scroll_epoch=self.scroll_epoch.wrapping_add(1);
         self.close_popups_from(0,cx);
@@ -533,6 +537,7 @@ impl Menu{
         self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.root_context=false;self.jump_context=None;self.pending_drop=None;self.confirmation=None;self.selected=0;cx.notify();
     }
     fn back(&mut self,cx:&mut Context<Self>){
+        if self.menu_item_edit.take().is_some(){cx.notify();return;}
         self.scroll_epoch=self.scroll_epoch.wrapping_add(1);
         self.close_popups_from(0,cx);
         self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);
@@ -1170,7 +1175,7 @@ impl Menu{
                     .into_any_element();
             }
         }
-        div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).px_2().py_1().flex_none().flex().items_center().justify_between().gap_1().cursor_pointer().when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).when(submenu,|d|d.aria_expanded(self.popups.iter().any(|p|p.key==format!("command:{}",item.name))))
+        div().id(SharedString::from(id)).role(Role::MenuItem).aria_label(label.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).w_full().min_h(px(if self.theme.touch{44.}else{0.})).px_2().when(column==0,|d|d.py_1()).when(column>0,|d|d.pt(px(self.theme.secondary_row_padding[1]as f32)).pb(px(self.theme.secondary_row_padding[3]as f32))).flex_none().flex().items_center().justify_between().gap_1().cursor_pointer().when(self.settings.rtl(),|d|d.flex_row_reverse().text_right()).when(submenu,|d|d.aria_expanded(self.popups.iter().any(|p|p.key==format!("command:{}",item.name))))
             .hover(move|s|s.bg(rgb(selection)).text_color(rgb(selection_text))).child(div().flex().items_center().gap_2().when_some(self.icon_queue.command(&item).filter(|_|show_icons),|d,path|d.child(img(path).size(px(self.icon_size("SmallIconSize",16.))))).child(div().text_sm().when(item.is_command("menu_settings")&&self.settings.boolean("BoldSettings",true),|d|d.font_weight(FontWeight::SEMIBOLD)).child(label))).when(submenu,|s|s.child(if self.settings.rtl(){"‹"}else{"›"}))
             .on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Command(hover_item.clone()),*hover,window,cx)))
             .on_click(cx.listener(move|this,_,window,cx|this.activate_root_row(RowAction::Command(item.clone()),window,cx))).into_any_element()
@@ -1188,16 +1193,32 @@ impl Menu{
     }
     fn update_menu_editor(&mut self,key:String,text:String,window:&mut Window,cx:&mut Context<Self>){
         let editor=cx.new(|cx|TextareaState::new(window,cx).rows(13).default_value(text));
-        self.page=Page::Customize(key,editor);cx.notify();
+        self.menu_item_edit=None;self.page=Page::Customize(key,editor);cx.notify();
     }
     fn menu_editor_ui(&self,key:&str,editor:&Entity<TextareaState>,cx:&mut Context<Self>)->AnyElement{
         use ruststart::openshell::{menu_editor::{self,Action},catalog};
         let style=self.settings.style();
         let text=editor.read(cx).value().to_string();
-        let mut panel=div().flex().flex_col().gap_2().child(div().text_lg().child(self.settings.ui_text("菜单项目列表")));
+        if let Some(edit)=&self.menu_item_edit{return self.menu_item_fields_ui(key,editor,edit,cx);}
+        let mut panel=div().flex().flex_col().gap_1().child(div().child(self.settings.ui_text("当前菜单项目")));
+        if style==MenuStyle::Win7{
+            panel=panel.child(div().flex().px_2().py_1().bg(rgb(0xe9e9e9)).child(div().flex_1().child("项目")).child(div().w(px(132.)).child("显示")).child(div().w(px(132.)).child("操作")));
+        }
         for (n,row) in menu_editor::rows(style,&text).into_iter().enumerate(){
             let label=if row.label==row.command||row.label.starts_with('$'){self.settings.ui_text(commands::command_label(&row.command))}else{row.label.clone()};
-            let mut line=div().flex().items_center().gap_1().pl(px((row.depth*12)as f32)).child(div().flex_1().overflow_hidden().text_sm().child(label));
+            let edit_row=row.clone();let edit_source=editor.clone();
+            let editable=!matches!(row.name.as_str(),"SEPARATOR"|"COLUMN_BREAK"|"COLUMN_PADDING");
+            let mut line=div().flex().items_center().gap_1().pl(px((row.depth*12)as f32)).border_b_1().border_color(rgb(0xdddddd))
+                .child(div().flex_1().overflow_hidden().text_sm().child(label))
+                .when(style==MenuStyle::Win7,|d|d.child(div().w(px(70.)).child(if row.disabled{"不显示"}else{"显示"})))
+                .when(editable,|d|d.child(settings_control(format!("edit-item-{n}"),"编辑…",false,cx.listener(move|this,_,window,cx|{
+                    let values=menu_editor::fields_for_item(&edit_source.read(cx).value().to_string(),&edit_row);
+                    let fields=values.into_iter().map(|value|{
+                        let input=cx.new(|cx|InputState::new(window,cx));
+                        input.update(cx,|state,cx|state.set_value(value.as_str(),window,cx));input
+                    }).collect();
+                    this.menu_item_edit=Some(MenuItemEdit{row:edit_row.clone(),fields});this.scroll.set_offset(point(px(0.),px(0.)));cx.notify();
+                }))));
             let mut actions=Vec::new();
             if row.index>0{actions.push((Action::Up,"↑"));}
             if row.index+1<row.count{actions.push((Action::Down,"↓"));}
@@ -1205,7 +1226,7 @@ impl Menu{
             actions.push((Action::Remove,"移除"));
             for (action,label) in actions{
                 let row=row.clone();let editor=editor.clone();let key=key.to_owned();
-                line=line.child(control(format!("menu-edit-{n}-{action:?}"),self.settings.ui_text(label),false,cx.listener(move|this,_,window,cx|{
+                line=line.child(settings_control(format!("menu-edit-{n}-{action:?}"),self.settings.ui_text(label),false,cx.listener(move|this,_,window,cx|{
                     let text=editor.read(cx).value().to_string();
                     if let Some(text)=menu_editor::edit(style,&text,&row,action){this.update_menu_editor(key.clone(),text,window,cx);}
                     else{this.error=Some("菜单内容已变化，请刷新列表".into());cx.notify();}
@@ -1213,18 +1234,50 @@ impl Menu{
             }
             panel=panel.child(line);
         }
-        let mut choices=div().flex().flex_wrap().gap_1();
+        let mut choices=div().flex().flex_col().gap_1();
         let mut available=if style==MenuStyle::Win7{catalog::standard_commands7().iter().map(|c|c.command.as_str()).filter(|c|!matches!(*c,"programs"|"search_box"|"recent_programs"|"shutdown_box")).collect::<Vec<_>>()}else{catalog::standard_commands().iter().map(|c|c.command.as_str()).collect::<Vec<_>>()};
         if !available.contains(&"separator"){available.push("separator");}
         for command in available{
             let editor=editor.clone();let key=key.to_owned();
             let label=self.settings.ui_text(commands::command_label(command));
-            choices=choices.child(control(format!("menu-add-{command}"),label,false,cx.listener(move|this,_,window,cx|{
+            choices=choices.child(settings_control(format!("menu-add-{command}"),label,false,cx.listener(move|this,_,window,cx|{
                 let text=editor.read(cx).value().to_string();
                 if let Some(text)=menu_editor::add(style,&text,"Items",command){this.update_menu_editor(key.clone(),text,window,cx);}
             })));
         }
-        panel.child(div().text_sm().child(self.settings.ui_text("添加菜单命令"))).child(choices).into_any_element()
+        div().flex().gap_3()
+            .child(div().flex_1().min_w(px(0.)).border_1().border_color(rgb(0xb0b0b0)).p_2().child(panel))
+            .child(div().w(px(180.)).flex_none().flex().flex_col().gap_1().child(self.settings.ui_text("可用命令"))
+                .child(div().border_1().border_color(rgb(0xb0b0b0)).p_1().child(choices))).into_any_element()
+    }
+    fn menu_item_fields_ui(&self,key:&str,editor:&Entity<TextareaState>,edit:&MenuItemEdit,cx:&mut Context<Self>)->AnyElement{
+        use ruststart::openshell::{menu_editor,settings_text::tokens};
+        let mut form=div().flex().flex_col().gap_2().child(div().font_weight(FontWeight::SEMIBOLD).child(format!("编辑菜单项目 ({})",edit.row.name)));
+        for (label,field) in ["命令","链接","标签","提示","图标","设置标志"].into_iter().zip(&edit.fields){
+            form=form.child(div().flex().items_center().gap_2().child(div().w(px(90.)).child(label)).child(div().flex_1().child(Input::new(field))));
+        }
+        let raw=&edit.fields[5];
+        let flags=tokens(&raw.read(cx).value().to_string(),"|, ;\t");
+        let mut checkboxes=div().flex().flex_wrap().gap_1();
+        for (flag,label) in [("SORT_ZA","倒序"),("SORT_ZA_CHILDREN","子菜单倒序"),("SORT_ONCE","仅排序一次"),
+            ("OPEN_UP","向上展开"),("OPEN_UP_CHILDREN","子菜单向上展开"),("INLINE","内联子项"),("SPLIT","分离按钮"),
+            ("NOEXPAND","不展开"),("MULTICOLUMN","多列"),("TRACK_RECENT","记录最近使用"),("NOTRACK_RECENT","不记录历史"),
+            ("NOEXTENSIONS","隐藏扩展名"),("SINGLE_EXPAND","单次展开")]{
+            let active=flags.iter().any(|f|f.eq_ignore_ascii_case(flag));let input=raw.clone();
+            checkboxes=checkboxes.child(settings_control(format!("item-flag-{flag}"),format!("{} {label}",if active{"☑"}else{"☐"}),active,cx.listener(move|_,_,window,cx|{
+                let mut flags=tokens(&input.read(cx).value().to_string(),"|, ;\t");
+                if flags.iter().any(|f|f.eq_ignore_ascii_case(flag)){flags.retain(|f|!f.eq_ignore_ascii_case(flag));}else{flags.push(flag.into());}
+                input.update(cx,|state,cx|state.set_value(flags.join("|"),window,cx));cx.notify();
+            })));
+        }
+        let row=edit.row.clone();let fields=edit.fields.clone();let editor=editor.clone();let key=key.to_owned();let style=self.settings.style();
+        form.child(checkboxes).child(div().flex().justify_end().gap_2()
+            .child(settings_control("edit-item-confirm","确定",true,cx.listener(move|this,_,window,cx|{
+                let values=fields.iter().map(|f|f.read(cx).value().to_string()).collect::<Vec<_>>();
+                let text=editor.read(cx).value().to_string();
+                if let Some(text)=menu_editor::edit_fields(style,&text,&row,&values){this.error=None;this.update_menu_editor(key.clone(),text,window,cx);}else{this.error=Some("菜单项目已变化或字段为空/无效".into());cx.notify();}
+            })))
+            .child(settings_control("edit-item-cancel","取消",false,cx.listener(|this,_,_,cx|{this.menu_item_edit=None;cx.notify();})))).into_any_element()
     }
     fn user_portrait(&self,cx:&mut Context<Self>)->AnyElement{
         let picture=self.settings.text("UserPicturePath").map(std::path::PathBuf::from).filter(|p|p.is_file()).or_else(crate::skin_port::user_picture);
@@ -1584,7 +1637,7 @@ impl Menu{
             panel=panel.child(row);
         }
         for (key,label,default,min,max,step) in [("SmallIconSize","小图标尺寸",24,12,64,4),("LargeIconSize","大图标尺寸",34,12,64,4),("MaxRecentDocuments","最近文档数量",15,0,100,1),("MaxRecentPrograms","最近程序数量",10,1,40,1)]{
-            if !visible(key,label){continue;}
+            if !visible(key,label)&&!(key=="MaxRecentDocuments"&&self.settings.style()==MenuStyle::Win7&&group("MainMenu")){continue;}
             let value=self.settings.integer(key,default);let value=if value<0{default}else{value};
             panel=panel.child(div().flex().items_center().justify_between().child(self.settings.ui_text(label)).child(div().flex().items_center().gap_2()
                 .child(settings_control(format!("{key}-less"),"−",false,cx.listener(move|this,_,_,cx|this.set(key,SettingValue::Int((value-step).max(min)),cx))))
@@ -1987,11 +2040,14 @@ impl Render for Menu {
                         this.set(&key_apply,SettingValue::Text(text),cx);
                         this.back(cx);
                     })));
-                    panel=panel.child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
-                        .child(Textarea::new(&editor));
-                    if !key.starts_with("SkinOptions"){
-                        panel=panel.child(control("refresh-menu-editor",self.settings.ui_text("刷新菜单列表"),false,cx.listener(move|_,_,_,cx|{cx.notify();})))
-                            .child(self.menu_editor_ui(&key,&editor,cx));
+                    if key.starts_with("SkinOptions"){
+                        panel=panel.child(div().text_sm().child("编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。")).child(Textarea::new(&editor));
+                    }else{
+                        if self.menu_item_edit.is_none(){
+                            panel=panel.child(settings_control("menu-raw-toggle",if self.menu_raw_visible{"返回菜单列表"}else{"高级：原始菜单文本"},false,cx.listener(|this,_,_,cx|{this.menu_raw_visible=!this.menu_raw_visible;cx.notify();})));
+                        }
+                        if self.menu_raw_visible{panel=panel.child(Textarea::new(&editor));}
+                        else{panel=panel.child(self.menu_editor_ui(&key,&editor,cx));}
                     }
                     body=body.child(panel);
                 }
@@ -2173,7 +2229,7 @@ impl Render for Menu {
                     if !hooks::native_start(){this.error=Some("系统开始菜单未能唤起".into());cx.notify();}
                 }))))
                 .when(self.settings.boolean("EnableSettings",true),|row|row.child(control("root-settings",self.settings.ui_text("设置"),false,cx.listener(|this,_,_,cx|this.navigate(Page::Settings,cx)))))
-                .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit",self.settings.ui_text("退出"),false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();}))))));
+                .when(self.settings.boolean("EnableExit",true),|row|row.child(control("exit",self.settings.ui_text("退出"),false,cx.listener(|this,_,_,cx|{this.close_popups_from(0,cx);this.hook.take();cx.quit();})))));
         }
         shell
 

@@ -94,6 +94,25 @@ pub fn edit(style:MenuStyle,text:&str,row:&Row,action:Action)->Option<String>{
         Some(replace_value(text,&row.group,&token_list(&names)))
     }
 }
+/// Fields of IDD_CUSTOMMENU / IDD_CUSTOMMENU7 in source order. Other
+/// properties and unsupported flags are kept byte-for-byte.
+pub const EDIT_FIELDS:[&str;6]=["Command","Link","Label","Tip","Icon","Settings"];
+pub fn fields_for_item(text:&str,row:&Row)->Vec<String>{
+    let doc=SettingsText::parse(text);
+    EDIT_FIELDS.iter().map(|field|doc.find_direct(&format!("{}.{field}",row.name)).unwrap_or("").to_owned()).collect()
+}
+pub fn edit_fields(style:MenuStyle,text:&str,row:&Row,values:&[String])->Option<String>{
+    if values.len()!=EDIT_FIELDS.len()||values.iter().any(|v|v.contains(['\r','\n','\0'])||v.len()>32768){return None;}
+    if matches!(row.name.as_str(),"SEPARATOR"|"COLUMN_BREAK"|"COLUMN_PADDING"){return None;}
+    if !rows(style,text).iter().any(|r|r.name==row.name&&r.group==row.group&&r.index==row.index){return None;}
+    if style==MenuStyle::Win7&&values[0].trim().is_empty()&&values[1].trim().is_empty(){return None;}
+    let mut updated=text.to_owned();
+    for (field,value) in EDIT_FIELDS.iter().zip(values){
+        let key=format!("{}.{field}",row.name);
+        if !value.is_empty()||SettingsText::parse(&updated).find_direct(&key).is_some(){updated=replace_value(&updated,&key,value);}
+    }
+    Some(updated)
+}
 pub fn add(style:MenuStyle,text:&str,group:&str,command:&str)->Option<String>{
     // Only offer upstream standard commands in the visual editor. Arbitrary
     // user-entered commands/paths are still editable using the text view.
@@ -127,6 +146,15 @@ mod tests{
         assert!(!rows(MenuStyle::Win7,&enabled)[0].disabled&&enabled.contains("NOEXPAND"));
         let removed=edit(MenuStyle::Win7,&enabled,&r[0],Action::Remove).unwrap();
         assert!(removed.contains("Item1.Unknown=a"));assert_eq!(rows(MenuStyle::Win7,&removed)[1].command,"run");
+    }
+    #[test]fn source_editor_fields_preserve_unknown_properties_and_validate_identity(){
+        let text="Item1.Command=computer\nItem1.Icon=foo.dll,1\nItem1.Unknown=keep\nItem2.Command=run\n";
+        let row=rows(MenuStyle::Win7,text).remove(0);let mut fields=fields_for_item(text,&row);
+        fields[2]="My computer".into();fields[5]="NOEXPAND|CUSTOM_FLAG".into();
+        let updated=edit_fields(MenuStyle::Win7,text,&row,&fields).unwrap();
+        assert!(updated.contains("Item1.Unknown=keep")&&updated.contains("Item2.Command=run"));
+        assert!(updated.contains("Item1.Label=My computer")&&updated.contains("Item1.Settings=NOEXPAND|CUSTOM_FLAG"));
+        fields[2]="bad\nItem2.Command=shutdown".into();assert!(edit_fields(MenuStyle::Win7,text,&row,&fields).is_none());
     }
     #[test]fn classic_edit_only_changes_target_group(){
         let text="Items=A, P, SEPARATOR\nP.Items=B, \"C D\"\nB.Command=run\nC D.Command=help\n";

@@ -1030,7 +1030,9 @@ mod tests {
         let cancel=std::sync::atomic::AtomicU64::new(1);
         let matching=autocomplete_search(&dir.to_string_lossy(),"示",&cancel,1).unwrap();
         assert_eq!(matching.len(),1);
-        assert_eq!(matching[0].target,source.to_string_lossy());
+        // Shell returns the long path even when TEMP uses an 8.3 alias.
+        // Compare the actual file identities instead of their spelling.
+        assert_eq!(PathBuf::from(&matching[0].target).canonicalize().unwrap(),source.canonicalize().unwrap());
         let folders=autocomplete_search(&dir.to_string_lossy(),"dest",&cancel,1).unwrap();
         assert_eq!(folders.len(),1);
         assert!(folders[0].target.ends_with('\\'));

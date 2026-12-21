@@ -145,5 +145,10 @@
   "网络": "Network",
   "打印机": "Printers",
   "此电脑": "This PC",
-  "展开": "Expand"
+  "展开": "Expand",
+  "菜单项目列表": "Menu items",
+  "显示": "Show",
+  "移除": "Remove",
+  "添加菜单命令": "Add menu command",
+  "刷新菜单列表": "Refresh menu list"
 }

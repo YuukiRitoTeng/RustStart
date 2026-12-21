@@ -1104,6 +1104,46 @@ impl Menu{
         },Err(e)=>self.error=Some(e)}
         cx.notify();
     }
+    fn update_menu_editor(&mut self,key:String,text:String,window:&mut Window,cx:&mut Context<Self>){
+        let editor=cx.new(|cx|TextareaState::new(window,cx).rows(13).default_value(text));
+        self.page=Page::Customize(key,editor);cx.notify();
+    }
+    fn menu_editor_ui(&self,key:&str,editor:&Entity<TextareaState>,cx:&mut Context<Self>)->AnyElement{
+        use ruststart::openshell::{menu_editor::{self,Action},catalog};
+        let style=self.settings.style();
+        let text=editor.read(cx).value().to_string();
+        let mut panel=div().flex().flex_col().gap_2().child(div().text_lg().child(self.settings.ui_text("菜单项目列表")));
+        for (n,row) in menu_editor::rows(style,&text).into_iter().enumerate(){
+            let label=if row.label==row.command{self.settings.ui_text(commands::command_label(&row.command))}else{row.label.clone()};
+            let mut line=div().flex().items_center().gap_1().pl(px((row.depth*12)as f32)).child(div().flex_1().overflow_hidden().text_sm().child(label));
+            let mut actions=Vec::new();
+            if row.index>0{actions.push((Action::Up,"↑"));}
+            if row.index+1<row.count{actions.push((Action::Down,"↓"));}
+            if style==MenuStyle::Win7{actions.push((Action::Toggle,if row.disabled{"显示"}else{"隐藏"}));}
+            actions.push((Action::Remove,"移除"));
+            for (action,label) in actions{
+                let row=row.clone();let editor=editor.clone();let key=key.to_owned();
+                line=line.child(control(format!("menu-edit-{n}-{action:?}"),self.settings.ui_text(label),false,cx.listener(move|this,_,window,cx|{
+                    let text=editor.read(cx).value().to_string();
+                    if let Some(text)=menu_editor::edit(style,&text,&row,action){this.update_menu_editor(key.clone(),text,window,cx);}
+                    else{this.error=Some("菜单内容已变化，请刷新列表".into());cx.notify();}
+                })));
+            }
+            panel=panel.child(line);
+        }
+        let mut choices=div().flex().flex_wrap().gap_1();
+        let mut available=if style==MenuStyle::Win7{catalog::standard_commands7().iter().map(|c|c.command.as_str()).filter(|c|!matches!(*c,"programs"|"search_box"|"recent_programs"|"shutdown_box")).collect::<Vec<_>>()}else{catalog::standard_commands().iter().map(|c|c.command.as_str()).collect::<Vec<_>>()};
+        if !available.contains(&"separator"){available.push("separator");}
+        for command in available{
+            let editor=editor.clone();let key=key.to_owned();
+            let label=self.settings.ui_text(commands::command_label(command));
+            choices=choices.child(control(format!("menu-add-{command}"),label,false,cx.listener(move|this,_,window,cx|{
+                let text=editor.read(cx).value().to_string();
+                if let Some(text)=menu_editor::add(style,&text,"Items",command){this.update_menu_editor(key.clone(),text,window,cx);}
+            })));
+        }
+        panel.child(div().text_sm().child(self.settings.ui_text("添加菜单命令"))).child(choices).into_any_element()
+    }
     fn settings_ui(&self,cx:&mut Context<Self>)->AnyElement{
         let mut panel=div().flex().flex_col().gap_3().p_3().child(div().text_xl().child(self.settings.ui_text("菜单布局")));
         let mut styles=div().flex().gap_2();
@@ -1672,15 +1712,21 @@ impl Render for Menu {
                 }
                 Page::Customize(key,editor)=>{
                     let key=key.clone();let editor=editor.clone();
-                    body=body.child(div().p_3().flex().flex_col().gap_2()
-                        .child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
-                        .child(Textarea::new(&editor))
-                        .child(control("apply-layout",self.settings.ui_text("应用菜单"),true,cx.listener(move|this,_,_,cx|{
-                            let text=editor.read(cx).value().to_string();
-                            if text.len()>256*1024||text.contains('\0'){this.error=Some("菜单配置过长或包含无效字符".into());cx.notify();return;}
-                            this.set(&key,SettingValue::Text(text),cx);
-                            this.back(cx);
-                        }))));
+                    let mut panel=div().p_3().flex().flex_col().gap_2();
+                    let key_apply=key.clone();let editor_apply=editor.clone();
+                    panel=panel.child(control("apply-layout",self.settings.ui_text("应用菜单"),true,cx.listener(move|this,_,_,cx|{
+                        let text=editor_apply.read(cx).value().to_string();
+                        if text.len()>256*1024||text.contains('\0'){this.error=Some("菜单配置过长或包含无效字符".into());cx.notify();return;}
+                        this.set(&key_apply,SettingValue::Text(text),cx);
+                        this.back(cx);
+                    })));
+                    panel=panel.child(div().text_sm().child(if key.starts_with("SkinOptions"){"编辑原始皮肤选项（每行 名称=值；布尔 1/0，也支持数字、文本、颜色及图片路径）。"}else{"编辑当前布局的原始菜单项目、命令、链接、标志及嵌套结构。"}))
+                        .child(Textarea::new(&editor));
+                    if !key.starts_with("SkinOptions"){
+                        panel=panel.child(control("refresh-menu-editor",self.settings.ui_text("刷新菜单列表"),false,cx.listener(move|_,_,_,cx|{cx.notify();})))
+                            .child(self.menu_editor_ui(&key,&editor,cx));
+                    }
+                    body=body.child(panel);
                 }
                 Page::Jumps(_,groups)=>{
                     let mut list=div().p_2().flex().flex_col().gap_2();

@@ -2,6 +2,7 @@
 //! Reference inputs and MIT notice: reference/open-shell/.
 pub mod settings_text;
 pub mod custom_menu;
+pub mod menu_editor;
 pub mod catalog;
 pub mod programs_tree;
 pub mod menu_history;

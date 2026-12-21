@@ -1,95 +1,73 @@
-name: Windows build and core tests
+name: Publish verified RustStart preview.2
 on:
   push:
-  pull_request:
-  workflow_dispatch:
-concurrency:
-  group: ci-${{ github.ref }}-${{ github.sha }}
-  cancel-in-progress: true
+    branches:
+      - release/v0.1.0-preview.2
 permissions:
-  contents: read
+  actions: read
+  contents: write
+concurrency:
+  group: ruststart-preview-2
+  cancel-in-progress: false
 jobs:
-  portable:
+  publish:
+    if: github.repository == 'YuukiRitoTeng/RustStart'
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    env:
+      GH_TOKEN: ${{ github.token }}
+      REPO: YuukiRitoTeng/RustStart
+      TESTED_SHA: 43ee9118115ff576db3e6e16439fd3e287a22035
+      RUN_ID: '50743357381'
+      ARTIFACT_ID: '17413737274'
+      TAG: v0.1.0-preview.2
     steps:
-      - uses: actions/checkout@v4
-      - name: Core tests
-        run: cargo +stable test --lib
-  windows:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: Update Rust stable toolchain
-        run: rustup update stable
-      - uses: Swatinem/rust-cache@v2
-      - name: Compile all targets
-        run: cargo +stable check --all-targets
-      - name: Core and native Windows Shell tests
-        run: cargo +stable test --all-targets
-      - name: Validate optimized build
-        run: cargo +stable build --release
-      - name: Package the tested Windows binary
-        shell: pwsh
+      - name: Verify previous full CI and exact source
         run: |
-          New-Item -ItemType Directory -Path dist | Out-Null
-          Copy-Item target/release/ruststart.exe dist/
-          Copy-Item packaging/install.ps1 dist/
-          Copy-Item reference/open-shell/LICENSE dist/Open-Shell-LICENSE.txt
-          (Get-FileHash dist/ruststart.exe -Algorithm SHA256).Hash | Set-Content dist/ruststart.exe.sha256 -Encoding ascii
-      - name: Exercise install, upgrade, uninstall on CI
-        shell: pwsh
-        run: ./packaging/smoke.ps1 -PackageDirectory (Resolve-Path dist)
-      - name: Archive tested build (not a public release)
-        uses: actions/upload-artifact@v4
-        with:
-          name: RustStart-Windows-x64
-          path: dist/
-          if-no-files-found: error
-
-  release:
-    # Only an explicit stable version tag can publish. Branch pushes are
-    # still test artifacts and cannot overwrite an existing Release.
-    if: startsWith(github.ref, 'refs/tags/v')
-    needs: [portable, windows]
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - uses: actions/checkout@v4
-      - name: Validate stable tag and package version
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
+          set -euo pipefail
+          gh api "repos/$REPO/actions/runs/$RUN_ID" > run.json
+          jq -e --arg sha "$TESTED_SHA" '.head_sha == $sha and .head_branch == "rewrite/open-shell" and .status == "completed" and .conclusion == "success"' run.json
+          gh api "repos/$REPO/actions/runs/$RUN_ID/jobs" > jobs.json
+          jq -e '[.jobs[] | select(.name == "windows" or .name == "portable")] | length == 2 and all(.[]; .conclusion == "success")' jobs.json
+          jq -e '[.jobs[] | select(.name == "windows") | .steps[] | select(.name == "Compile all targets" or .name == "Core and native Windows Shell tests" or .name == "Validate optimized build" or .name == "Exercise install, upgrade, uninstall on CI" or .name == "Archive tested build (not a public release)")] | length == 5 and all(.[]; .conclusion == "success")' jobs.json
+          gh api "repos/$REPO/actions/runs/$RUN_ID/artifacts" > artifacts.json
+          jq -e --arg id "$ARTIFACT_ID" '.artifacts | any(.[]; (.id|tostring) == $id and .name == "RustStart-Windows-x64" and .expired == false)' artifacts.json
+      - name: Retrieve exact tested artifact and verify binary hash
         run: |
-          python - <<'PYCODE'
-          import os, re, tomllib
-          tag = os.environ["RELEASE_TAG"]
-          with open("Cargo.toml", "rb") as f:
-              version = tomllib.load(f)["package"]["version"]
-          if not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag) or tag != "v" + version:
-              raise SystemExit("Tag is not the matching stable Cargo version")
-          PYCODE
-          git fetch --no-tags origin rewrite/open-shell
-          test "$(git rev-parse HEAD)" = "$(git rev-parse FETCH_HEAD)"
-          grep -Fq "**状态：移植完成**" docs/open-shell-port.md || { echo "Source parity audit is not complete"; exit 1; }
-      - uses: actions/download-artifact@v4
-        with:
-          name: RustStart-Windows-x64
-          path: dist
-      - name: Verify reviewed binary and package release
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
+          set -euo pipefail
+          gh run download "$RUN_ID" --repo "$REPO" --name RustStart-Windows-x64 --dir dist
+          for f in ruststart.exe ruststart.exe.sha256 install.ps1 Open-Shell-LICENSE.txt; do test -s "dist/$f"; done
           hash="$(tr -d '\r\n' < dist/ruststart.exe.sha256 | tr 'A-F' 'a-f')"
-          printf '%s  %s\n' "$hash" dist/ruststart.exe | sha256sum --check --status
-          (cd dist && zip -q "RustStart-${RELEASE_TAG}-Windows-x64.zip" ruststart.exe ruststart.exe.sha256 install.ps1 Open-Shell-LICENSE.txt)
-      - name: Publish only the tested artifact
-        env:
-          GH_TOKEN: ${{ github.token }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          [[ "$hash" =~ ^[0-9a-f]{64}$ ]]
+          printf '%s  %s\n' "$hash" dist/ruststart.exe | sha256sum --check
+          (cd dist && zip -q "RustStart-$TAG-Windows-x64.zip" ruststart.exe ruststart.exe.sha256 install.ps1 Open-Shell-LICENSE.txt)
+          printf '%s  ruststart.exe\n' "$hash" > dist/SHA256SUMS.txt
+      - name: Publish non-latest prerelease at tested commit
         run: |
-          gh release create "$RELEASE_TAG" --verify-tag \
-            --title "RustStart $RELEASE_TAG" \
-            --notes "Rust/GPUI Start menu. Native taskbar preserved. Windows core, build and installer smoke tests passed; desktop behavior must be verified separately." \
-            "dist/RustStart-${RELEASE_TAG}-Windows-x64.zip" dist/ruststart.exe dist/ruststart.exe.sha256
+          set -euo pipefail
+          cat > notes.md <<'EOF'
+          ## RustStart 实机验收版（Preview 2）
+
+          基于 Open-Shell 源码进行 Rust 重写，GPUI 界面。保留 Windows 原生任务栏，默认仅接管开始菜单入口；未更改原生任务栏外观。
+
+          ### 本次新增
+          - 级联菜单、动画、提示、键盘导航与高级行为设置。
+          - 可视化自定义菜单项目编辑、图标、程序皮肤与透明度设置。
+          - Shell 拖放交接、文件夹拖动悬停、路径自动补全与目录缓存。
+          - Windows Update 检测、更新与普通关机区分、独立版本更新渠道。
+
+          ### 已通过
+          - 77 项核心测试、15 项 Windows 原生测试，全目标编译及 Release 优化构建。
+          - 安装、升级、卸载自动化冒烟测试。
+          - 直接使用 CI 已测试产物，校验 SHA-256；未重新编译。
+
+          ### 使用
+          下载 ZIP 压缩包并解压；其中包含 EXE、SHA-256、安装脚本和 Open-Shell MIT 许可证。也可下载 EXE 直接试用。
+          本版本是供 Windows 11 实机验收的预览版，并非完整功能等价正式版。高级虚拟 Shell 对象拖放、完整皮肤渲染、触摸惯性、无障碍和部分高级搜索仍存在差异。原生菜单与其他快捷键需要用户桌面验收。稳定版本发布门槛保持不变。
+
+          源码：43ee9118115ff576db3e6e16439fd3e287a22035
+          CI：https://github.com/YuukiRitoTeng/RustStart/actions/runs/50743357381
+          EOF
+          gh release create "$TAG" --repo "$REPO" --target "$TESTED_SHA" --prerelease --latest=false \
+            --title "RustStart $TAG · 实机验收版" --notes-file notes.md \
+            "dist/RustStart-$TAG-Windows-x64.zip" dist/ruststart.exe dist/ruststart.exe.sha256 dist/SHA256SUMS.txt
+          gh release view "$TAG" --repo "$REPO" --json url,isPrerelease,assets

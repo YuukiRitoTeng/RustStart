@@ -92,7 +92,8 @@ struct Popup {
     root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,
     settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,
     skin_image:crate::skin_port::BitmapCache,
-    title:String,animation:Option<(Instant,menu_behavior::Animation)>,hover_tip:Option<String>,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,
+    icon_queue:icons::IconQueue,
+    title:String,animation:Option<(Instant,menu_behavior::Animation)>,hover_tip:Option<String>,rows:Vec<RowAction>,focus:FocusHandle,scroll:ScrollHandle,scroll_epoch:u64,
     anchors:HashMap<usize,(FocusHandle,ScrollAnchor)>,selected:Option<usize>,hover:Option<usize>,hover_epoch:u64,loading:bool,error:Option<String>,
     _registration:Option<Registration>,
 }
@@ -155,6 +156,7 @@ impl Popup{
     fn new(root:WeakEntity<Menu>,root_window:AnyWindowHandle,level:usize,parent:AnyWindowHandle,mut spec:Spec,settings:RuntimeSettings,theme:ruststart::openshell::skin::Theme,registry:Option<Registry>,window:&mut Window,cx:&mut Context<Self>)->Self{
         let focus=cx.focus_handle();focus.focus(window,cx);
         let accessibility=settings.boolean("EnableAccessibility",true);
+        if let Some(hwnd)=hwnd(window){hooks::own_menu_shadow(hwnd,settings.boolean("MenuShadow",true));}
         let loading=spec.folder.is_some();
         let selected=if spec.select_last{spec.rows.iter().rposition(|r|selectable(r,&settings))}else{None};
         let policy=spec.policy;
@@ -180,7 +182,7 @@ impl Popup{
                 });
             }).detach();
         }else{apply_policy(&mut spec.rows,policy,&settings,None);split_nodes(&mut spec.rows,spec.auto_columns);}
-        Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),title:spec.title,animation:spec.animation,hover_tip:None,rows:spec.rows,focus,scroll:ScrollHandle::new(),
+        Self{root,root_window,level,parent,settings,theme,skin_image:Default::default(),icon_queue:Default::default(),title:spec.title,animation:spec.animation,hover_tip:None,rows:spec.rows,focus,scroll:ScrollHandle::new(),scroll_epoch:0,
             anchors:HashMap::new(),selected,hover:None,hover_epoch:0,loading,error:None,_registration:Registration::new(registry,window,accessibility)}
     }
     fn emit(&self,event:Event,window:&Window,cx:&mut Context<Self>){
@@ -193,6 +195,19 @@ impl Popup{
                 let _=root.update(cx,|menu,cx|menu.popup_event(event,anchor,level,parent,window,cx));
             });
         });
+    }
+    fn scroll_hover(&mut self,down:bool,over:bool,cx:&mut Context<Self>){
+        self.scroll_epoch=self.scroll_epoch.wrapping_add(1);let epoch=self.scroll_epoch;
+        if !over{return;}
+        let speed=self.settings.integer("SubMenuScrollSpeed",3);
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|this,cx|{
+            loop{
+                let keep=this.update(cx,|this,cx|{if this.scroll_epoch!=epoch{return false;}let moved=scroll_step(&this.scroll,down,speed);if moved{cx.notify();}moved}).unwrap_or(false);
+                if !keep{return;}
+                executor.timer(Duration::from_millis(40)).await;
+            }
+        }).detach();
     }
     fn hover_row(&mut self,index:usize,over:bool,window:&mut Window,cx:&mut Context<Self>){
         if !over{if self.hover==Some(index){self.hover=None;self.hover_tip=None;self.hover_epoch=self.hover_epoch.wrapping_add(1);cx.notify();}return;}
@@ -306,7 +321,7 @@ impl Render for Popup{
                 }
                 this.emit(Event::Activate(action.clone()),window,cx);}}));
             if let RowAction::Node(n,pinned)=&action{
-                row=row.child(icon(n,24.));
+                row=row.child(icon(n,24.,&self.icon_queue));
                 if n.item.is_new&&self.settings.boolean("HighlightNew",true){row=row.bg(rgba(0x60824e66));}
                 if self.settings.boolean("EnableContextMenu",true)&&!n.item.is_apps_folder{
                     let n=n.clone();let pinned=*pinned;
@@ -342,6 +357,13 @@ impl Render for Popup{
         if !self.loading&&self.rows.is_empty(){column=column.child(div().p_3().child(self.settings.ui_text("没有项目")));}
         if let Some(error)=&self.error{column=column.child(div().p_2().text_sm().child(error.clone()));}
         rows=rows.child(column);
+        let requests=self.rows.iter().filter_map(|row|icons::IconQueue::for_row(&self.settings,row)).collect::<Vec<_>>();
+        if let Some((generation,batch))=self.icon_queue.start(requests){
+            let task=cx.background_spawn(async move{icons::resolve(batch)});
+            cx.spawn(async move|this,cx|{
+                let result=task.await;let _=this.update(cx,|this,cx|{if this.icon_queue.complete(generation,result){cx.notify();}});
+            }).detach();
+        }
         let opacity=menu_behavior::opacity(&self.settings);
         let background=self.skin_image.get(self.theme.submenu_bitmap.as_ref(),window,None);
         let (alpha,dy)=if let Some((start,a))=self.animation{
@@ -352,9 +374,12 @@ impl Render for Popup{
             .flex().flex_col().gap_1();
         if let Some(image)=background{popup=popup.child(img(ImageSource::Render(image)).absolute().top_0().left_0().size_full().object_fit(ObjectFit::Fill));}
         if let Some(tip)=&self.hover_tip{popup=popup.child(div().absolute().bottom(px(8.)).left(px(8.)).right(px(8.)).p_2().rounded_md().bg(rgba(0x16252ef8)).text_color(rgb(0xeaf4f5)).text_xs().child(tip.clone()));}
+        let scrolling=self.scroll.max_offset().y>px(0.);
+        if scrolling{popup=popup.child(div().id("popup-scroll-up").w_full().text_center().cursor_pointer().child("⌃").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(false,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,false,this.settings.integer("SubMenuScrollSpeed",3));cx.notify();})));}
         popup.child(div().text_sm().px_2().py_1().child(self.title.clone()))
             .when_some(self.theme.font.clone(),|d,font|d.font_family(font))
             .capture_key_down(cx.listener(|this,event:&KeyDownEvent,window,cx|this.keyboard(event,window,cx))).child(rows)
+            .when(scrolling,|d|d.child(div().id("popup-scroll-down").w_full().text_center().cursor_pointer().child("⌄").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(true,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,true,this.settings.integer("SubMenuScrollSpeed",3));cx.notify();}))))
     }
 }
 

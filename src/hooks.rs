@@ -475,6 +475,7 @@ pub fn popup_event(hwnd:HWND,open:bool){
 /// Operates only on the RustStart HWND, never on any taskbar window.
 pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,settings:&RuntimeSettings,size:(i32,i32)) -> bool {
     let accessibility=settings.boolean("EnableAccessibility",true);
+    own_menu_shadow(hwnd,settings.boolean("MenuShadow",true));
     if !unsafe { IsWindow(Some(hwnd)) }.as_bool() { return false; }
     if unsafe { IsWindowVisible(hwnd) }.as_bool() { if accessibility{popup_event(hwnd,false);}unsafe { let _ = ShowWindow(hwnd, SW_HIDE); } return false; }
     let monitor = match anchor { Some((x,y)) => unsafe { MonitorFromPoint(POINT{x,y},MONITOR_DEFAULTTONEAREST) }, None => unsafe { MonitorFromWindow(GetForegroundWindow(),MONITOR_DEFAULTTONEAREST) } };
@@ -492,6 +493,16 @@ pub fn toggle_own_window(hwnd: HWND, anchor: Option<(i32,i32)>,settings:&Runtime
     true
 }
 
+/// Open-Shell sets the menu window class drop-shadow flag. Restrict the
+/// operation to a window owned by RustStart; no taskbar/style changes.
+pub fn own_menu_shadow(hwnd:HWND,enabled:bool){
+    let mut pid=0;
+    unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
+    if pid!=std::process::id(){return;}
+    let style=unsafe{GetClassLongW(hwnd,GCL_STYLE)};
+    let flags=if enabled{style|CS_DROPSHADOW.0}else{style&!CS_DROPSHADOW.0};
+    if style!=flags{unsafe{SetClassLongW(hwnd,GCL_STYLE,flags as i32);}}
+}
 /// OLE handoff is only permitted when a held drag actually leaves all of
 /// this process's menu windows. No capture or input injection is performed.
 pub fn cursor_outside_owned_menu()->bool{
@@ -503,7 +514,7 @@ pub fn cursor_outside_owned_menu()->bool{
     unsafe{GetWindowThreadProcessId(hwnd,Some(&mut pid));}
     pid!=std::process::id()
 }
-pub fn left_button_down()->bool{unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)}<0}
+pub fn left_button_down()->bool{(unsafe{GetAsyncKeyState(VK_LBUTTON.0 as i32)})<0}
 /// Read the OS's MenuShowDelay without changing system settings.
 pub fn system_menu_delay()->u32{
     let mut delay=400u32;

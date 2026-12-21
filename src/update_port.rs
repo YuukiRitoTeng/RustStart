@@ -65,6 +65,28 @@ fn installed_root()->Result<std::path::PathBuf,String>{
     if std::fs::read_to_string(root.join(".ruststart-install")).map_err(|e|e.to_string())?.trim_start_matches('\u{feff}').trim()!="RustStart.OpenShellPort.v1"||!root.join("install.ps1").is_file(){return Err("找不到已安装版本的安装标识".into());}
     Ok(root)
 }
+fn sha256(data:&[u8])->Result<String,String>{
+    type Algorithm=*mut c_void;
+    #[link(name="bcrypt")]
+    unsafe extern "system"{
+        fn BCryptOpenAlgorithmProvider(algorithm:*mut Algorithm,id:*const u16,implementation:*const u16,flags:u32)->i32;
+        fn BCryptHash(algorithm:Algorithm,secret:*mut u8,secret_len:u32,input:*const u8,input_len:u32,output:*mut u8,output_len:u32)->i32;
+        fn BCryptCloseAlgorithmProvider(algorithm:Algorithm,flags:u32)->i32;
+    }
+    struct Provider(Algorithm);
+    impl Drop for Provider{fn drop(&mut self){unsafe{BCryptCloseAlgorithmProvider(self.0,0)};}}
+    let mut handle=ptr::null_mut();let name=wide("SHA256");
+    let status=unsafe{BCryptOpenAlgorithmProvider(&mut handle,name.as_ptr(),ptr::null(),0)};
+    if status<0{return Err(format!("无法初始化 SHA-256（{status:#x}）"));}
+    let provider=Provider(handle);
+    let mut digest=[0u8;32];let len=u32::try_from(data.len()).map_err(|_|"更新文件太大")?;
+    let status=unsafe{BCryptHash(provider.0,ptr::null_mut(),0,data.as_ptr(),len,digest.as_mut_ptr(),32)};
+    if status<0{return Err(format!("SHA-256 计算失败（{status:#x}）"));}
+    Ok(digest.iter().map(|b|format!("{b:02x}")).collect())
+}
+#[test]fn windows_sha256_known_vector(){
+    assert_eq!(sha256(b"abc").unwrap(),"ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+}
 pub fn install(available:Available)->Result<(),String>{
     use std::{fs,io::Write,time::{SystemTime,UNIX_EPOCH}};
     let root=installed_root()?;
@@ -77,6 +99,7 @@ pub fn install(available:Available)->Result<(),String>{
     if expected.len()!=64||!expected.bytes().all(|b|b.is_ascii_hexdigit()){return Err("无效的 SHA-256 校验值".into());}
     let binary=request("github.com",&format!("{prefix}ruststart.exe"),128*1024*1024,false)?.ok_or("找不到更新程序")?;
     if !binary.starts_with(b"MZ"){return Err("下载结果不是 Windows 可执行文件".into());}
+    if !sha256(&binary)?.eq_ignore_ascii_case(expected){return Err("更新文件 SHA-256 校验失败，未启动安装程序".into());}
     let id=SystemTime::now().duration_since(UNIX_EPOCH).map_err(|e|e.to_string())?.as_millis();
     // Exclusive, non-reused directory. Do not write to the installed binary.
     let stage=root.join(format!("update-{}-{id}",std::process::id()));

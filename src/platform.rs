@@ -63,10 +63,24 @@ impl Com {
 impl Drop for Com { fn drop(&mut self) { let release: unsafe extern "system" fn(Handle) -> u32 = unsafe { std::mem::transmute(self.method(2)) }; unsafe { release(self.0); } } }
 struct GdiBitmap(Handle);
 impl Drop for GdiBitmap { fn drop(&mut self) { unsafe { DeleteObject(self.0); } } }
+fn icon_path(target:&str)->Option<PathBuf>{
+    let dir=config_dir().ok()?.join("icons-v1");
+    let mut hash=std::collections::hash_map::DefaultHasher::new();target.hash(&mut hash);
+    Some(dir.join(format!("{:016x}.png",hash.finish())))
+}
+pub(crate) fn cached_icon(target:&str)->Option<PathBuf>{icon_path(target).filter(|p|p.is_file())}
+fn save_icon(path:&Path,pixels:&[u8],width:u32,height:u32)->Option<PathBuf>{
+    use std::sync::atomic::{AtomicU64,Ordering};
+    static NEXT:AtomicU64=AtomicU64::new(0);
+    fs::create_dir_all(path.parent()?).ok()?;
+    let tmp=path.with_extension(format!("{}.{}.tmp",std::process::id(),NEXT.fetch_add(1,Ordering::Relaxed)));
+    let saved=image::save_buffer_with_format(&tmp,pixels,width,height,image::ColorType::Rgba8,image::ImageFormat::Png).ok().is_some();
+    if saved{let _=fs::rename(&tmp,path);}
+    let _=fs::remove_file(&tmp);
+    path.is_file().then(||path.to_owned())
+}
 fn icon(item: &Com, target: &str) -> Option<PathBuf> {
-    let dir = config_dir().ok()?.join("icons-v1"); fs::create_dir_all(&dir).ok()?;
-    let mut hash = std::collections::hash_map::DefaultHasher::new(); target.hash(&mut hash);
-    let path = dir.join(format!("{:016x}.png", hash.finish())); if path.is_file() { return Some(path); }
+    let path=icon_path(target)?;if path.is_file(){return Some(path);}
     let factory = item.query(&IMAGE_FACTORY).ok()?;
     let get: unsafe extern "system" fn(Handle, Size, u32, *mut Handle) -> HResult = unsafe { std::mem::transmute(factory.method(3)) };
     let mut bitmap = ptr::null_mut(); let hr = unsafe { get(factory.0, Size {cx: 48, cy: 48}, 4, &mut bitmap) }; if hr < 0 || bitmap.is_null() { return None; }
@@ -80,7 +94,7 @@ fn icon(item: &Com, target: &str) -> Option<PathBuf> {
     if rows != h { return None; }
     let all_zero = pixels.chunks_exact(4).all(|p| p[3] == 0);
     for p in pixels.chunks_exact_mut(4) { p.swap(0,2); if all_zero { p[3] = 255; } else if p[3] != 0 && p[3] != 255 { let a = p[3] as u32; for c in &mut p[..3] { *c = ((*c as u32 * 255 / a).min(255)) as u8; } } }
-    let tmp = path.with_extension("tmp"); image::save_buffer_with_format(&tmp, &pixels, w as u32,h as u32,image::ColorType::Rgba8,image::ImageFormat::Png).ok()?; fs::rename(tmp, &path).ok()?; Some(path)
+    save_icon(&path,&pixels,w as u32,h as u32)
 }
 fn shell_apps() -> Result<Vec<Entry>, String> {
     let _apartment = Apartment::new()?;
@@ -142,7 +156,20 @@ impl Power {
     }
 }
 
+/// Colorize only a grayscale modern-app icon, keeping its original alpha
+/// and leaving the ordinary cached PNG untouched (ItemManager.cpp).
+pub(crate) fn monochrome_icon(path:&Path)->Option<PathBuf>{
+    let mut picture=image::open(path).ok()?.into_rgba8();
+    if picture.pixels().any(|p|p[3]>12&&(p[0].abs_diff(p[1])>8||p[1].abs_diff(p[2])>8)){return None;}
+    let color=unsafe{windows::Win32::Graphics::Gdi::GetSysColor(windows::Win32::Graphics::Gdi::COLOR_HIGHLIGHT)};
+    let rgb=[color as u8,(color>>8) as u8,(color>>16) as u8];
+    let variant=path.with_file_name(format!("{}-mono-{color:06x}.png",path.file_stem()?.to_string_lossy()));
+    if variant.is_file(){return Some(variant);}
+    for p in picture.pixels_mut(){p[0]=rgb[0];p[1]=rgb[1];p[2]=rgb[2];}
+    save_icon(&variant,picture.as_raw(),picture.width(),picture.height())
+}
 pub(crate) fn icon_for_target(target:&str)->Option<PathBuf> {
+    if let Some(path)=cached_icon(target){return Some(path);}
     let _apartment=Apartment::new().ok()?;
     let item=Com::parse(target).ok()?;
     icon(&item,target)

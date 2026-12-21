@@ -11,6 +11,7 @@ use ruststart::openshell::{
 use std::{cell::RefCell,collections::{HashMap,HashSet},sync::{Arc,atomic::{AtomicU64,Ordering}},time::{Duration,Instant}};
 use windows::Win32::Foundation::HWND;
 mod cascade;
+mod icons;
 
 #[derive(Clone)]
 enum Page {
@@ -48,12 +49,14 @@ struct Menu {
     search:Entity<InputState>,
     menu_focus:FocusHandle,
     scroll:ScrollHandle,
+    scroll_epoch:u64,
     rows:RefCell<Vec<RowFocus>>,
     row_handles:RefCell<HashMap<String,(FocusHandle,ScrollAnchor)>>,
     settings:RuntimeSettings,
     theme:ruststart::openshell::skin::Theme,
     skin_dpi:u32,
     skin_image:crate::skin_port::BitmapCache,
+    icon_queue:icons::IconQueue,
     glass_state:Option<bool>,
     animation:Option<(Instant,menu_behavior::Animation)>,
     hover_tip:Option<String>,
@@ -106,10 +109,17 @@ fn control(id:impl Into<SharedString>,label:impl Into<SharedString>,active:bool,
         .bg(rgba(if active{0x426d76cc}else{0x283c4966}))
         .hover(|s|s.bg(rgba(0x426d7699))).child(label).on_click(click)
 }
-fn icon(node:&Node,size:f32)->AnyElement{
-    if let Some(path)=&node.icon {return img(path.clone()).size(px(size)).into_any_element();}
+fn icon(node:&Node,size:f32,queue:&icons::IconQueue)->AnyElement{
+    if let Some(path)=queue.path(node) {return img(path).size(px(size)).into_any_element();}
     div().size(px(size)).rounded_md().bg(rgba(0x52727b99)).flex().items_center().justify_center()
         .child(if node.folder(){"▰".into()}else{node.name().chars().next().unwrap_or('?').to_string()}).into_any_element()
+}
+fn scroll_step(scroll:&ScrollHandle,down:bool,speed:i64)->bool{
+    let offset=scroll.offset();let max=scroll.max_offset();
+    let delta=px(34.*speed.clamp(1,20)as f32/6.);
+    let next=if down{(offset.y-delta).max(-max.y)}else{(offset.y+delta).min(px(0.))};
+    if offset.y==next{return false;}
+    scroll.set_offset(point(offset.x,next));true
 }
 fn show_programs_for_style(settings:&RuntimeSettings)->bool{settings.style()!=MenuStyle::Win7||settings.integer("ProgramsStyle",1)!=2}
 fn power_label(p:PowerCommand)->&'static str{
@@ -153,7 +163,7 @@ impl Menu{
         }else{(None,None)};
         let skin_dpi=(window.scale_factor()*96.).round()as u32;
         let (theme,skin_error)=match crate::skin_port::load(&settings,skin_dpi){Ok(theme)=>(theme,None),Err(e)=>(Default::default(),Some(e))};
-        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
+        let mut this=Self{search,menu_focus:cx.focus_handle(),scroll:ScrollHandle::new(),scroll_epoch:0,rows:RefCell::new(Vec::new()),row_handles:RefCell::new(HashMap::new()),settings,theme,skin_dpi,skin_image:Default::default(),icon_queue:Default::default(),glass_state:None,animation:None,hover_tip:None,save_allowed,catalog:Catalog::default(),page:Page::Home,navigation:Vec::new(),popups:Vec::new(),popup_epoch:0,root_hover:None,root_hover_epoch:0,tree_ticket:0,tree_children:HashMap::new(),
             context:None,context_expanded:None,jump_context:None,pending_drop:None,native_dragging:false,native_drag_generation:0,confirmation:None,indexed:Vec::new(),path_results:Vec::new(),search_warning:None,search_ticket:Arc::new(AtomicU64::new(0)),
             folder_ticket:0,catalog_ticket:0,last_refresh:None,loading:true,searching:false,selected:0,search_expanded:None,search_view_rows:12,search_hint:"搜索程序、文件或设置".into(),error:error.or(skin_error).or(translation_error),backup_notice:None,update_status:None,update_available:None,update_checking:false,hook,initial_action,_watch:None,refresh_pending:false,hook_status,subscriptions:vec![sub]};
         this.restart_watch(cx);this.refresh(cx);
@@ -319,6 +329,7 @@ impl Menu{
                         }
                         diagnostics::event(this.settings.log_categories,diagnostics::ITEMS,"catalog_entries",catalog.search.len() as u64);
                         this.catalog=catalog;
+                        if this.settings.boolean("PreCacheIcons",true){this.load_icons(cx);}
                         // Expanded rows must not retain entries from a removed program.
                         this.tree_children.clear();
                     }
@@ -328,6 +339,17 @@ impl Menu{
                 cx.notify();
             });
         }).detach();cx.notify();
+    }
+    fn load_icons(&mut self,cx:&mut Context<Self>){
+        let mut requests=self.rows.borrow().iter().filter_map(|row|icons::IconQueue::for_row(&self.settings,&row.action)).collect::<Vec<_>>();
+        if self.settings.boolean("PreCacheIcons",true){
+            requests.extend(self.catalog.search.iter().filter_map(|n|icons::IconQueue::request(&self.settings,n)));
+        }
+        let Some((generation,batch))=self.icon_queue.start(requests)else{return;};
+        let task=cx.background_spawn(async move{icons::resolve(batch)});
+        cx.spawn(async move|this,cx|{
+            let result=task.await;let _=this.update(cx,|this,cx|{if this.icon_queue.complete(generation,result){if this.settings.boolean("PreCacheIcons",true){this.load_icons(cx);}cx.notify();}});
+        }).detach();
     }
     fn start_search(&mut self,cx:&mut Context<Self>){
         let query=self.search.read(cx).value().to_string();
@@ -429,7 +451,24 @@ impl Menu{
     fn results(&self,cx:&App)->Vec<Entry>{
         self.result_sections(cx).into_iter().flat_map(|section|section.entries).collect()
     }
+    fn scroll_hover(&mut self,down:bool,over:bool,cx:&mut Context<Self>){
+        self.scroll_epoch=self.scroll_epoch.wrapping_add(1);let epoch=self.scroll_epoch;
+        if !over{return;}
+        let speed=self.settings.integer("MainMenuScrollSpeed",3);
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|this,cx|{
+            loop{
+                let keep=this.update(cx,|this,cx|{
+                    if this.scroll_epoch!=epoch{return false;}
+                    let moved=scroll_step(&this.scroll,down,speed);if moved{cx.notify();}moved
+                }).unwrap_or(false);
+                if !keep{return;}
+                executor.timer(Duration::from_millis(40)).await;
+            }
+        }).detach();
+    }
     fn navigate(&mut self,page:Page,cx:&mut Context<Self>){
+        self.scroll_epoch=self.scroll_epoch.wrapping_add(1);
         self.close_popups_from(0,cx);
         if self.settings.style()==MenuStyle::Win7&&self.settings.boolean("MainMenuAnimate",true)&&matches!(page,Page::Home|Page::Programs|Page::Apps|Page::Jumps(..)){self.animation=hooks::menu_animation(&self.settings,false).map(|a|(Instant::now(),a));}
         if matches!(page,Page::Programs|Page::Apps|Page::Recent|Page::Folder(_,_,_,_)|Page::Commands(_,_)|Page::Jumps(_,_)){crate::menu_sound::play(&self.settings,"SoundPopup");}
@@ -437,6 +476,7 @@ impl Menu{
         self.navigation.push(self.page.clone());self.page=page;self.scroll.set_offset(point(px(0.),px(0.)));self.context=None;self.jump_context=None;self.pending_drop=None;self.confirmation=None;self.selected=0;cx.notify();
     }
     fn back(&mut self,cx:&mut Context<Self>){
+        self.scroll_epoch=self.scroll_epoch.wrapping_add(1);
         self.close_popups_from(0,cx);
         self.folder_ticket=self.folder_ticket.wrapping_add(1);self.page=self.navigation.pop().unwrap_or(Page::Home);
         if self.settings.style()==MenuStyle::Win7&&self.settings.boolean("MainMenuAnimate",true)&&matches!(self.page,Page::Home|Page::Programs|Page::Apps|Page::Jumps(..)){self.animation=hooks::menu_animation(&self.settings,false).map(|a|(Instant::now(),a));}
@@ -556,7 +596,7 @@ impl Menu{
     fn request_power(&mut self,power:PowerCommand,window:&mut Window,cx:&mut Context<Self>){
         self.close_popups_from(0,cx);
         if !shell_port::power_available(power,&self.settings){self.error=Some("当前 Windows 策略或会话不允许此电源操作".into());cx.notify();return;}
-        if power==PowerCommand::ShutdownDialog{
+        if power==PowerCommand::ShutdownDialog||(power==PowerCommand::LogOff&&!self.settings.boolean("ConfirmLogOff",false)){
             if let Some(h)=&self.hook{h.dismiss();}
             let hwnd=HasWindowHandle::window_handle(&*window).ok().and_then(|handle|match handle.as_raw(){RawWindowHandle::Win32(h)=>Some(HWND(h.hwnd.get() as *mut _)),_=>None});
             if let Err(e)=shell_port::execute_power(power,hwnd,&self.settings){self.error=Some(e);}
@@ -976,9 +1016,9 @@ impl Menu{
         if !tree{row=row.on_hover(cx.listener(move|this,hover:&bool,window,cx|this.hover_root_row(RowAction::Node(hover_node.clone(),pinned),*hover,window,cx)));}
         if grid{
             row=row.w(px(102.)).h(px(self.icon_size("LargeIconSize",34.).max(34.)+54.)).p_2().flex().flex_col().items_center().justify_center().gap_2()
-                .child(icon(node,self.icon_size("LargeIconSize",34.))).child(div().max_w_full().text_sm().overflow_hidden().child(display_name.clone()));
+                .child(icon(node,self.icon_size("LargeIconSize",34.),&self.icon_queue)).child(div().max_w_full().text_sm().overflow_hidden().child(display_name.clone()));
         }else{
-            row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.)))
+            row=row.w_full().h(px((self.icon_size("SmallIconSize",24.).max(24.)+16.).max(if self.theme.touch{44.}else{0.}))).px_2().flex().items_center().gap_3().child(icon(node,self.icon_size("SmallIconSize",24.),&self.icon_queue))
                 .child(div().flex_1().overflow_hidden().text_sm().child(display_name));
             if folder{
                 let arrow=node.clone();
@@ -1051,6 +1091,7 @@ impl Menu{
         match self.settings.set(key,value){Ok(())=>{
             if key.starts_with("Skin")||matches!(key,"MenuStyle"|"SearchBox"|"OverrideDPI"|"EnableTouch"|"Language"|"ReportSkinErrors"){self.update_theme();}
             if key=="PinnedItemsPath"{self.restart_watch(cx);}
+            if matches!(key,"DelayIcons"|"PreCacheIcons"|"InvertMetroIcons"){self.icon_queue.reset();}
             if let Some(h)=&self.hook{h.configure(&self.settings);}
             self.persist();self.refresh(cx);
         },Err(e)=>self.error=Some(e)}
@@ -1155,6 +1196,8 @@ impl Menu{
             ("SubMenuAnimationAlways","每次展开子菜单均播放动画"),("MainMenuAnimate","菜单页面切换动画"),("EnableExplorer","允许从菜单打开文件夹"),
             ("CheckWinUpdates","检测待重启的 Windows 更新"),("StartScreenShortcut","显示原生开始菜单入口"),
             ("CascadingMenu","右键菜单分组 RustStart 操作"),("SameSizeColumns","等宽菜单列"),("BoldSettings","强调菜单设置入口"),
+            ("ConfirmLogOff","注销前确认"),("MenuShadow","菜单窗口阴影"),
+            ("PreCacheIcons","预加载程序图标"),("DelayIcons","异步加载未缓存图标"),("InvertMetroIcons","单色应用图标使用系统强调色"),
         ]{
             if !self.settings.enabled(key){continue;}
             let enabled=self.settings.boolean(key,false);
@@ -1170,7 +1213,7 @@ impl Menu{
             ("UserPicturePath","自定义头像图片路径"),("MenuCaption","经典菜单标题"),
             ("InfotipDelay","项目提示显示/隐藏延时（毫秒，逗号分隔）"),("FolderInfotipDelay","文件夹提示显示/隐藏延时（毫秒，逗号分隔）"),
             ("MainMenuAnimationSpeed","主菜单动画时长（毫秒）"),("SubMenuAnimationSpeed","子菜单动画时长（毫秒）"),
-            ("DragHideDelay","拖出菜单后隐藏延时（毫秒）"),
+            ("DragHideDelay","拖出菜单后隐藏延时（毫秒）"),("MainMenuScrollSpeed","主菜单自动滚动速度（1–20）"),("SubMenuScrollSpeed","子菜单自动滚动速度（1–20）"),
         ]{
             if !self.settings.enabled(key){continue;}
             let value=match self.settings.value(key){Some(SettingValue::Int(v))=>v.to_string(),Some(SettingValue::Text(v))=>v,_=>continue};
@@ -1401,7 +1444,7 @@ impl Render for Menu {
                 let (focus,anchor)=self.row_focus(&id,0,RowAction::Search(entry.clone()),cx);
                 let mut row=div().id(SharedString::from(id)).role(Role::Button).aria_label(name.clone()).track_focus(&focus).anchor_scroll(Some(anchor)).focus(|s|s.bg(rgba(0x527a85cc))).rounded_md().px_3().py_2().flex().items_center().gap_3().cursor_pointer()
                     .bg(rgba(if selected{0x426d768c}else{0x00000000})).hover(|s|s.bg(rgba(0x47636a8c)));
-                if let Some(path)=&entry.icon{row=row.child(img(path.clone()).size(px(26.)));}
+                if let Some(path)=self.icon_queue.entry(entry){row=row.child(img(path).size(px(26.)));}
                 row=row.child(div().flex_1().text_sm().child(name)).child(div().text_xs().text_color(rgb(0xb6cbd2)).child(match entry.kind{Kind::App=>"应用",Kind::File=>"文件",Kind::Setting=>"设置"}))
                     .on_click(cx.listener(move|this,_,_,cx|this.launch(&target,None,false,cx)));
                 list=list.child(row);index+=1;
@@ -1616,6 +1659,7 @@ impl Render for Menu {
             }
         }
         let opacity=menu_behavior::opacity(&self.settings);
+        self.load_icons(cx);
         let visible=self.rows.borrow().iter().map(|r|r.id.clone()).collect::<HashSet<_>>();
         self.row_handles.borrow_mut().retain(|id,_|visible.contains(id));
         let bitmap=if searching{self.theme.search_bitmap.as_ref().or(self.theme.main_bitmap.as_ref())}
@@ -1643,7 +1687,14 @@ impl Render for Menu {
         if self.settings.integer("SearchBox",1)!=0&&!matches!(self.page,Page::Settings|Page::Rename(_,_)|Page::CreateItem(_,_,_)|Page::Recycle(_)|Page::EditSetting(_,_,_)|Page::Customize(_, _)|Page::Backup(_)){
             shell=shell.child(Input::new(&self.search));
         }
+        let scrolling=self.scroll.max_offset().y>px(0.)&&!searching&&self.settings.style()!=MenuStyle::Win7&&!matches!(self.page,Page::Settings|Page::EditSetting(..)|Page::Customize(..)|Page::Backup(..)|Page::Rename(..)|Page::Recycle(..)|Page::CreateItem(..));
+        if scrolling{
+            shell=shell.child(div().id("main-scroll-up").w_full().text_center().cursor_pointer().child("⌃").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(false,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,false,this.settings.integer("MainMenuScrollSpeed",3));cx.notify();})));
+        }
         shell=shell.child(body);
+        if scrolling{
+            shell=shell.child(div().id("main-scroll-down").w_full().text_center().cursor_pointer().child("⌄").on_hover(cx.listener(|this,over:&bool,_,cx|this.scroll_hover(true,*over,cx))).on_click(cx.listener(|this,_,_,cx|{scroll_step(&this.scroll,true,this.settings.integer("MainMenuScrollSpeed",3));cx.notify();})));
+        }
         if let Some((node,pinned))=&self.context{
             let cascade_context=self.settings.boolean("CascadingMenu",false);
             let expanded=!cascade_context||self.context_expanded.as_deref()==Some(node.target());

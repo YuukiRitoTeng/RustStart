@@ -60,7 +60,15 @@ pub fn control_panel_allowed()->bool{!restricted(REST_NOCONTROLPANEL)&&!restrict
 fn remote_session()->bool{
     (unsafe{windows::Win32::UI::WindowsAndMessaging::GetSystemMetrics(windows::Win32::UI::WindowsAndMessaging::SM_REMOTESESSION)})!=0
 }
+fn flyout_option(name:&str)->bool{
+    use windows::Win32::System::Registry::*;
+    let mut value=1u32;let mut size=4u32;
+    let status=unsafe{RegGetValueW(HKEY_LOCAL_MACHINE,w!("SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Explorer\\FlyoutMenuSettings"),PCWSTR(wide(name).as_ptr()),RRF_RT_REG_DWORD,None,Some((&mut value as *mut u32).cast()),Some(&mut size))};
+    status!=windows::Win32::Foundation::ERROR_SUCCESS||value!=0
+}
 pub fn command_available(command:&str,settings:&RuntimeSettings)->bool{
+    let flyout=match command{"lock"=>Some("ShowLockOption"),"sleep"=>Some("ShowSleepOption"),"hibernate"=>Some("ShowHibernateOption"),_=>None};
+    if flyout.is_some_and(|name|!flyout_option(name)){return false;}
     match command{
         "run"=>!restricted(REST_NORUN),
         "logoff"=>!restricted(REST_STARTMENULOGOFF),
@@ -130,7 +138,7 @@ fn appid(item:&IShellItem)->Option<String>{
     unsafe{PSGetPropertyKeyFromName(w!("System.AppUserModel.ID"),&mut key)}.ok()?;
     text(unsafe{item.GetString(&key)}.ok()?).filter(|s|!s.is_empty())
 }
-fn node(item:&IShellItem,in_programs:bool,modern_container:bool)->Option<(ShellProgram,Option<PathBuf>,Option<String>)>{
+fn node(item:&IShellItem,in_programs:bool,modern_container:bool,eager:bool)->Option<(ShellProgram,Option<PathBuf>,Option<String>)>{
     let mut name=display(item,SIGDN_NORMALDISPLAY)?;
     if name.is_empty()||name.starts_with("@{"){return None;}
     let target=display(item,SIGDN_DESKTOPABSOLUTEPARSING)?;
@@ -149,18 +157,18 @@ fn node(item:&IShellItem,in_programs:bool,modern_container:bool)->Option<(ShellP
         is_folder:flags&0x2000_0000!=0&&!modern_container,hidden:flags&0x0008_0000!=0,is_modern,
         is_desktop_app:appid.as_deref()==Some("Microsoft.Windows.Desktop"),is_new:false,in_programs};
     if program.hidden{return None;}
-    let icon=platform::icon_for_target(&target);
+    let icon=if eager{platform::icon_for_target(&target)}else{platform::cached_icon(&target)};
     Some((program,icon,appid))
 }
 type RawNode=(ShellProgram,Option<PathBuf>,Option<String>);
-fn enumerate(item:&IShellItem,in_programs:bool,modern:bool)->Result<Vec<RawNode>,String>{
+fn enumerate(item:&IShellItem,in_programs:bool,modern:bool,eager:bool)->Result<Vec<RawNode>,String>{
     let e:IEnumShellItems=result(unsafe{item.BindToHandler(None,&BHID_EnumItems)})?;
     let mut rows=Vec::new();
     loop {
         let mut row=[None];let mut count=0;
         result(unsafe{e.Next(&mut row,Some(&mut count))})?;
         if count==0{break;}
-        if let Some(item)=row[0].take(){if let Some(n)=node(&item,in_programs,modern){rows.push(n);}}
+        if let Some(item)=row[0].take(){if let Some(n)=node(&item,in_programs,modern,eager){rows.push(n);}}
     }
     Ok(rows)
 }
@@ -180,7 +188,7 @@ fn list(roots:&[String],in_programs:bool,modern:bool,settings:&RuntimeSettings,o
     let mut sources=Vec::new();
     for target in roots {
         let mut source=Vec::new();
-        match parse(target).and_then(|f|enumerate(&f,in_programs,modern)){
+        match parse(target).and_then(|f|enumerate(&f,in_programs,modern,!settings.boolean("DelayIcons",true))){
             Ok(rows)=>for (mut p,icon,appid) in rows{
                 let path=Path::new(&p.target);
                 let linked=if !modern&&settings.boolean("ExpandFolderLinks",true)&&path.extension().is_some_and(|e|e.eq_ignore_ascii_case("lnk")){
@@ -226,7 +234,7 @@ fn recent_documents(directory:&Path,maximum:i64,sort:i64,numeric:bool)->Result<V
         let Some(target)=shortcut_target(&path).filter(|target|target.is_file())else{continue;};
         let extension=target.extension().map(|e|e.to_string_lossy().into_owned()).unwrap_or_default();
         let Ok(item)=parse(&path.to_string_lossy())else{continue;};
-        let Some((program,icon,appid))=node(&item,false,false)else{continue;};
+        let Some((program,icon,appid))=node(&item,false,false,true)else{continue;};
         if program.display_name.to_lowercase().ends_with(".lnk"){continue;}
         if let Some(item)=programs_tree::merge_programs([program],[],false,false).pop(){
             rows.push((Node{item,icon,appid,folder_target:None},extension));
@@ -380,7 +388,7 @@ pub fn pin_path(path:&Path,settings:&RuntimeSettings)->Result<(),String>{
     if !path.is_absolute()||(!path.is_file()&&!path.is_dir()){return Err("仅支持存在的本地文件或文件夹".into());}
     let _apartment=Apartment::new()?;
     let item=parse(&path.to_string_lossy())?;
-    let (program,icon,appid)=node(&item,false,false).ok_or("无法解析 Shell 项目")?;
+    let (program,icon,appid)=node(&item,false,false,true).ok_or("无法解析 Shell 项目")?;
     let item=programs_tree::merge_programs([program],[],false,false).pop().ok_or("项目不能固定")?;
     pin(&Node{item,icon,appid,folder_target:None},settings)
 }

@@ -238,6 +238,12 @@ pub fn menu_bounds_with_offset(monitor:Bounds,work:Bounds,width:i32,height:i32,a
 #[cfg(test)]
 mod geometry_tests {
     use super::*;
+    #[test]fn offsets_cannot_place_menu_on_taskbar(){
+        let monitor=Bounds{left:0,top:0,right:1920,bottom:1080};
+        let work=Bounds{bottom:1032,..monitor};
+        let placed=menu_bounds_with_offset(monitor,work,500,400,Some((900,1060)),(10000,10000),false,true);
+        assert_eq!(placed,Bounds{left:1420,top:632,right:1920,bottom:1032});
+    }
     #[test]fn start_button_anchors_without_moving_taskbar(){
         let monitor=Bounds{left:-1920,top:0,right:0,bottom:1080};
         let work=Bounds{bottom:1032,..monitor};
